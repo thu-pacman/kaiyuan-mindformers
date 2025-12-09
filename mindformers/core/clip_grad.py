@@ -86,7 +86,8 @@ class ClipGradNorm(Cell):
         """clip grad."""
         square_sum = self.hyper_map(get_square_sum, x)
         global_norm = F.sqrt(F.addn(square_sum))
+        origin_global_norm = global_norm
         cond = self.greater_equal(global_norm, self.clip_norm)
         global_norm = F.select(cond, global_norm, self.clip_norm)
         clip_x = self.hyper_map(F.partial(apply_global_norm, self.clip_norm, global_norm), x)
-        return clip_x, global_norm
+        return clip_x, origin_global_norm

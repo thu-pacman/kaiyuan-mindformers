@@ -16,11 +16,12 @@
 
 import os
 import traceback
+import time
 
 from mindformers.tools.logger import get_logger
 from .cloud_adapter import mox_adapter
 from ..utils import DEBUG_INFO_PATH, PROFILE_INFO_PATH, PLOG_PATH, LAST_TRANSFORM_LOCK_PATH,\
-    get_output_root_path, get_remote_save_url
+    get_output_root_path, get_remote_save_url, RANK_FINISH_PATH
 
 
 def cloud_monitor(log=get_logger()):
@@ -45,12 +46,22 @@ def cloud_monitor(log=get_logger()):
 
 def _last_transform(local_id, log=get_logger()):
     """Transform file when progress ending or except."""
+    local_node_id = local_id % 8
+    finish_file = RANK_FINISH_PATH.replace("*", str(local_node_id))
+    os.mknod(finish_file)
+    world_size = int(os.getenv("RANK_SIZE", '1'))
+    if world_size > 8:
+        world_size = 8
     if os.environ.get("SPECIAL_ID") and get_remote_save_url():
         target_dir = get_remote_save_url()
         mox_adapter(src_dir=get_output_root_path(),
                     target_dir=get_remote_save_url(), log=log)
     else:
         if local_id % 8 == 0 and get_remote_save_url():
+            for i in range(world_size):
+                finish_file = RANK_FINISH_PATH.replace("*", str(i))
+                while not os.path.exists(finish_file):
+                    time.sleep(1)
             target_dir = get_remote_save_url()
             mox_adapter(src_dir=get_output_root_path(), target_dir=target_dir, log=log)
     if local_id % 8 == 0 and get_remote_save_url():

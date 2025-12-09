@@ -518,19 +518,20 @@ class PerplexityMetric(nn.Metric):
                 return
             if self.auto_parallel:
                 ms.context.set_auto_parallel_context(parallel_mode='data_parallel', full_batch=False)
-            logits, labels, input_mask = inputs[0], inputs[1], inputs[2]
+#             logits, labels, input_mask = inputs[0], inputs[1], inputs[2]
 
-            # input_mask was added 1 in GPT2LMModel to avoid allgather issue in Mindspore1.10
-            input_mask = self.sub(input_mask, 1)
+#             # input_mask was added 1 in GPT2LMModel to avoid allgather issue in Mindspore1.10
+#             input_mask = self.sub(input_mask, 1)
 
-            batch_size, seq_length, _ = logits.shape
+#             batch_size, seq_length, _ = logits.shape
 
-            logits = self.reshape(logits[::, :-1, ::], (batch_size * (seq_length - 1), -1))
-            labels = self.reshape(labels[::, 1:], (-1,))
-            input_mask = self.reshape(input_mask[::, 1:], (-1,))
+#             logits = self.reshape(logits[::, :-1, ::], (batch_size * (seq_length - 1), -1))
+#             labels = self.reshape(labels[::, 1:], (-1,))
+#             input_mask = self.reshape(input_mask[::, 1:], (-1,))
 
-            loss = self.loss(logits, labels, input_mask)
-            loss = float(loss.asnumpy())
+#             loss = self.loss(logits, labels, input_mask)
+            loss = inputs[0]
+            loss = float(loss.asnumpy().item())
             self.total_loss += loss
             self.num_data += 1
             if self.auto_parallel:
@@ -538,16 +539,17 @@ class PerplexityMetric(nn.Metric):
                                              full_batch=True,
                                              pipeline_stages=self.pipeline_stages)
         else:
-            logits, labels, input_mask = inputs[0], inputs[1], inputs[2]
+#             logits, labels, input_mask = inputs[0], inputs[1], inputs[2]
 
-            batch_size, seq_length, _ = logits.shape
+#             batch_size, seq_length, _ = logits.shape
 
-            logits = self.reshape(logits[::, :-1, ::], (batch_size * (seq_length - 1), -1))
-            labels = self.reshape(labels[::, 1:], (-1,))
-            input_mask = self.reshape(input_mask[::, 1:], (-1,))
+#             logits = self.reshape(logits[::, :-1, ::], (batch_size * (seq_length - 1), -1))
+#             labels = self.reshape(labels[::, 1:], (-1,))
+#             input_mask = self.reshape(input_mask[::, 1:], (-1,))
 
-            loss = self.loss(logits, labels, input_mask)
-            loss = float(loss.asnumpy())
+#             loss = self.loss(logits, labels, input_mask)
+            loss = inputs[0]
+            loss = float(loss.asnumpy().item())
             self.total_loss += loss
             self.num_data += 1
 
@@ -557,7 +559,7 @@ class PerplexityMetric(nn.Metric):
             return None
         avg_loss = float(self.total_loss / self.num_data)
         result = {"loss": avg_loss, "PPL": math.exp(avg_loss)}
-        if self.pipeline_parallel:
+        if self.pipeline_parallel and (self.rank_id == (self.device_num - 1)):
             print("Average Loss and PPL Metric:", result)
         return result
 
@@ -689,7 +691,7 @@ class PromptAccMetric(nn.Metric):
             sub_mask_list = sub_mask_list[1:]
 
             loss = self.loss(sub_logits, sub_tokens, sub_mask_list)
-            loss = float(loss.asnumpy())
+            loss = float(loss.asnumpy().item())
             ppl_list.append(loss)  # smaller, better
         ppl_ms = ms.Tensor(ppl_list, dtype=ms.float32)
         ppl_ms = self.reshape(ppl_ms, (batch_size, num_labels))

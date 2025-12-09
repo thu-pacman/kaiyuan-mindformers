@@ -51,6 +51,7 @@ PROFILE_INFO_PATH = '/cache/profile'
 PLOG_PATH = '/root/ascend/log'
 LOCAL_DEFAULT_PATH = os.getenv("LOCAL_DEFAULT_PATH", './output')
 LAST_TRANSFORM_LOCK_PATH = "/tmp/last_transform_done.lock"
+RANK_FINISH_PATH = "/cache/rank_*_finish.txt"
 
 _PROTOCOL = 'obs'
 _PROTOCOL_S3 = 's3'

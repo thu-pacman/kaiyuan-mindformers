@@ -15,6 +15,7 @@
 """LLaMA Model Layers' APIs."""
 
 from enum import Enum
+import math
 import numpy as np
 
 from mindspore.common.tensor import Tensor
@@ -24,6 +25,7 @@ import mindspore.common.dtype as mstype
 from mindspore.ops import operations as P
 from mindspore.ops import functional as F
 from mindspore.nn.cell import Cell
+from mindspore.common.initializer import Normal
 
 try:
     from mindspore._checkparam import Validator
@@ -193,7 +195,7 @@ class LlamaEmbedding(Cell):
         self.embedding_size = embedding_size
         self.embedding_weight = Parameter(
             initializer(param_init, [self.vocab_table_size, self.embedding_size], dtype=param_init_type),
-            name='embedding_weight', parallel_optimizer=False)
+            name='embedding_weight', parallel_optimizer=True)
         self.gather = P.Gather()
 
     def construct(self, input_ids):
@@ -273,7 +275,14 @@ class LlamaRMSNorm(nn.Cell):
         self.add.shard((strategy_in, ()))
         self.mul.shard((strategy_in, strategy_in))
         self.mul2.shard((strategy_in, (1,)))
-
+    
+    def recompute(self):
+        self.square.recompute()
+        self.mean.recompute()
+        self.rsqrt.recompute()
+        self.add.recompute()
+        self.mul.recompute()
+        self.mul2.recompute()
 
 class LlamaFeedForward(Cell):
     r"""
@@ -309,6 +318,8 @@ class LlamaFeedForward(Cell):
                  multiple_of,
                  hidden_act=LlamaSiLU,
                  ffn_dim_multiplier=None,
+                 mup_width_base=-1,
+                 init_std=0.01,
                  compute_dtype=mstype.float16,
                  param_init_type=mstype.float32):
         super().__init__()
@@ -330,24 +341,32 @@ class LlamaFeedForward(Cell):
 
         self.mul = P.Mul()
         self.cast = P.Cast()
+        sigma = init_std
+        if mup_width_base > 0:
+            ratio = dim / mup_width_base
+            sigma = sigma / math.sqrt(ratio)
+
         self.w1 = Linear(in_channels=dim,
                          out_channels=hidden_dim,
                          activation=hidden_act,
                          has_bias=False,
                          compute_dtype=compute_dtype,
-                         param_init_type=param_init_type)
+                         param_init_type=param_init_type,
+                         weight_init=Normal(sigma=sigma, mean=0))
 
         self.w2 = Linear(in_channels=hidden_dim,
                          out_channels=dim,
                          has_bias=False,
                          compute_dtype=compute_dtype,
-                         param_init_type=param_init_type)
+                         param_init_type=param_init_type,
+                         weight_init=Normal(sigma=sigma, mean=0))
 
         self.w3 = Linear(in_channels=dim,
                          out_channels=hidden_dim,
                          has_bias=False,
                          compute_dtype=compute_dtype,
-                         param_init_type=param_init_type)
+                         param_init_type=param_init_type,
+                         weight_init=Normal(sigma=sigma, mean=0))
 
     def construct(self, x):
         """Forward process of the FeedForward"""

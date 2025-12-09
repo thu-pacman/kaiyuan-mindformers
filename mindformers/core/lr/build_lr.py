@@ -19,8 +19,9 @@ from mindspore import nn
 
 from mindformers.tools.register import MindFormerRegister, MindFormerModuleType, MindFormerConfig
 from .lr_schedule import ConstantWarmUpLR, CosineWithWarmUpLR, \
-    LinearWithWarmUpLR, CosineWithRestartsAndWarmUpLR, PolynomialWithWarmUpLR
-
+    LinearWithWarmUpLR, CosineWithRestartsAndWarmUpLR, PolynomialWithWarmUpLR, WarmUpStableDecayLR, \
+    WarmUpCosineDecayLR, WarmUpStableExpDecayLR, WarmUpStablePowerDecayLR, WarmUpStableSqrtDecayLR, \
+    WIDSqrtLR
 
 def build_lr(
         config: dict = None, default_args: dict = None,
@@ -85,6 +86,27 @@ def register_mf_lr():
     MindFormerRegister.register_cls(
         PolynomialWithWarmUpLR, module_type=MindFormerModuleType.LR, alias="polynomial")
 
+    ############################### build for WSD ##############################
+    MindFormerRegister.register_cls(
+        WarmUpStableDecayLR, module_type=MindFormerModuleType.LR, alias="warmup_stable_decay")
+
+    MindFormerRegister.register_cls(
+        WarmUpCosineDecayLR, module_type=MindFormerModuleType.LR, alias="warmup_cosine_linear")
+
+    MindFormerRegister.register_cls(
+        WarmUpStableExpDecayLR, module_type=MindFormerModuleType.LR, alias="warmup_stable_exp_decay")
+
+    MindFormerRegister.register_cls(
+        WarmUpStablePowerDecayLR, module_type=MindFormerModuleType.LR, alias="warmup_stable_power_decay")
+
+    MindFormerRegister.register_cls(
+        WarmUpStableSqrtDecayLR, module_type=MindFormerModuleType.LR, alias="warmup_stable_1-sqrt_decay")
+
+    MindFormerRegister.register_cls(
+        WarmUpStableSqrtDecayLR, module_type=MindFormerModuleType.LR, alias="warmup_stable_1-sqrt_decay")
+
+    MindFormerRegister.register_cls(
+        WIDSqrtLR, module_type=MindFormerModuleType.LR, alias="warmup_increase_1-sqrt_decay")
 
 register_ms_lr()
 register_mf_lr()

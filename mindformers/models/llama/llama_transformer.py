@@ -29,16 +29,193 @@ from mindspore.common.parameter import Parameter
 from mindspore.context import ParallelMode
 from mindspore.ops import operations as P
 from mindspore.parallel._utils import _get_parallel_mode, _is_sharding_propagation
-try:
-    from mindspore.nn.layer.flash_attention import FlashAttention
-    FLASHATTENTION_VALID = True
-except ImportError:
-    FLASHATTENTION_VALID = False
+from mindspore.common.initializer import Normal
+
+from flash_attention.flash_attention_impl import get_flash_attention
 
 from mindformers.models.llama.llama_layer import LlamaFeedForward, LlamaRMSNorm, LlamaRotaryEmbedding
 from mindformers.modules.layers import _check_input_dtype, Linear
 from mindformers.modules.transformer import TransformerOpParallelConfig
 
+HEAD_DIM_MAX_LIMIT = 256
+
+class FlashAttention(nn.Cell):
+    """Flash Attention Layer.
+
+    This function contains the flash attention primitives used in FlashAttention (see paper)
+    `FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness <https://arxiv.org/pdf/2205.14135.pdf>`
+
+    Specifically, it includes the following:
+
+    1. An interface for calling flashattention operation.
+    2. Two configuration parameters for enabling local block sparse of flashattention.
+
+    Args:
+        head_dim(int): The hidden size of input.
+        dropout_rate(float): The dropout rate of the attention score. Default 0.0.
+        prev_block_num(int): A integer to define the number of blocks to look ahead for local block sparse attention.
+            Default 65536.
+        next_block_num(int): A integer to define the number of blocks to look behind for local block sparse attention.
+            Default 65536.
+        tiling_stgy_name(str): A str to define tiling strategy of flash attention.
+        dp(int): data parallel.
+            Default 1.
+        mp(int): model parallel.
+            Default 1.
+        have_attention_mask_batch(bool): indicates whether attention_mask contains the batch dimension.
+            Default True
+        alibi(bool): This parameter indicates whether the flashattention supports the Alibi.
+            Default: False
+
+
+    Inputs:
+      - **query** (Tensor) - Tensor query (:class:`mstype.fp16` [batch_size, head_num, seq_length, head_dim])
+      - **key** (Tensor) - Tensor key (:class:`mstype.fp16` [batch_size, head_num, seq_length, head_dim])
+      - **value** (Tensor) - Tensor value (:class:`mstype.fp16` [batch_size, head_num, seq_length, head_dim])
+      - **attention_mask** (Tensor) - Float Tensor the mask of (:class:`mstype.fp16` [batch_size, seq_length,
+          seq_length]): A matrix to pass masked information.
+
+    Outputs:
+        A Tensor. The output of the attention with shape [batch_size, head_num, seq_length, head_dim]
+
+    Supported Platforms:
+        ``Ascend``
+
+    Examples:
+        >>> import numpy as np
+        >>> from mindspore import dtype as mstype
+        >>> from acctransformer.flash_attention.nn.layer.flash_attention import FlashAttention
+        >>> from mindspore import Tensor
+        >>> model = FlashAttention(head_dim=128,
+        ...                        dropout_rate=0.1,
+        ...                        prev_block_num=7,
+        ...                        next_block_num=0
+        ...                        )
+        >>> query = Tensor(np.ones((2, 16, 4096, 128)), mstype.float16)
+        >>> key = Tensor(np.ones((2, 16, 4096, 128)), mstype.float16)
+        >>> value = Tensor(np.ones((2, 16, 4096, 128)), mstype.float16)
+        >>> attention_mask = Tensor(np.triu(np.ones((1, 128, 128)), k=1), mstype.float16)
+        >>> output = model(query, key, value, attention_mask)
+        >>> print(output.shape)
+        (2, 16, 4096, 128)
+    """
+
+    def __init__(self,
+                 head_dim,
+                 dropout_rate=0.0,
+                 prev_block_num=65536,
+                 next_block_num=65536,
+                 tiling_stgy_name="sparse",
+                 dp=1,
+                 mp=1,
+                 have_attention_mask_batch=True,
+                 alibi=False
+                 ):
+        super(FlashAttention, self).__init__()
+
+        if head_dim > HEAD_DIM_MAX_LIMIT:
+            raise ValueError("head_dim too large, reduce head_dim and try again.")
+        if alibi:
+            raise ValueError("alibi not supported in the current version.")
+
+        self.flash_attention = get_flash_attention(
+            prev_block_num=prev_block_num,
+            next_block_num=next_block_num,
+            tiling_stgy_name=tiling_stgy_name
+        )
+        self.flash_attention.add_prim_attr("primitive_target", "Ascend")
+
+        self.scale_factor = Tensor([1. / math.sqrt(math.sqrt(head_dim))], dtype=mstype.float16)
+        self.scale_mul = ops.Mul().shard(((dp, mp, 1, 1), (1,)))
+        self.dropout_rate = dropout_rate
+        self.enable_dropout = self.dropout_rate > 0.0
+        self.have_attention_mask_batch = have_attention_mask_batch
+        self.alibi = alibi
+
+        if self.enable_dropout:
+            self.keep_prob = Tensor(1 - self.dropout_rate, dtype=mstype.float16)
+            self.fill_v2 = ops.FillV2().shard(((dp, mp, 1, 1), ()))
+            self.tensor_one = Tensor(1.0, mstype.float16)
+            self.drop_gen_mask = ops.DropoutGenMask()
+            self.do_dropout = ops.DropoutDoMask().shard(((dp, mp, 1, 1),))
+            self.depend = ops.Depend()
+
+    def shard(self, in_strategy=None, out_strategy=None):
+        """Distributed configuration of FlashAttention
+        :param in_strategy: Describe the split strategy of operator input. Default: None.
+        :param out_strategy: Describe the split strategy of operator output, it is only for certain operators,
+                                  such as MatMul. Default: None.
+        :return:
+        """
+        if in_strategy is None:
+            # default: dp=1, mp=1, construct inputs only contain q, k, v
+            in_strategy = (
+                (1, 1, 1, 1),
+                (1, 1, 1, 1),
+                (1, 1, 1, 1),
+            )
+        self.flash_attention.shard(in_strategy)
+        dp = in_strategy[0][0]
+        mp = in_strategy[0][1]
+        self.flash_attention.add_prim_attr("dev_matrix_shape", [dp, mp, 1, 1])
+        inputs_tensor_map = [
+            [3, 2, 1, 0],
+            [3, 2, 1, 0],
+            [3, 2, 1, 0],
+        ]
+        if self.have_attention_mask_batch:
+            inputs_tensor_map.append([3, 1, 0])
+        else:
+            inputs_tensor_map.append([-1, 1, 0])
+
+        input_empty_args_num = 2
+        # dropout_mask
+        if self.enable_dropout:
+            input_empty_args_num -= 1
+            inputs_tensor_map.append([3, 2, 1, 0])
+
+        if self.alibi:
+            input_empty_args_num -= 1
+            inputs_tensor_map.append([3, 2, 1, 0])
+
+        self.flash_attention.add_prim_attr("inputs_tensor_map", inputs_tensor_map)
+
+        self.flash_attention.add_prim_attr("outputs_tensor_map", [
+            [3, 2, 1, 0],  # O
+            [3, 2, 1],  # L
+        ])
+        self.flash_attention.add_prim_attr("as_loss_divisor", 0)
+        self.flash_attention.add_prim_attr("empty_mirror_ops", input_empty_args_num)
+
+    def construct(self, q, k, v, attn_mask=None, alibi_mask=None):
+        """FlashAttention forward
+        :param q:           [bsz, head_num, seq_len, head_dim]
+        :param k:           [bsz, head_num, seq_len, head_dim]
+        :param v:           [bsz, head_num, seq_len, head_dim]
+        :param attn_mask:   [1 or bsz, seq_len, seq_len], if not None
+        :param alibi_mask: [bsz, head_num, 1, seq_len], if not None
+        :return: o          [bsz, head_num, seq_len, head_dim]
+        """
+        q = self.scale_mul(q, self.scale_factor)
+        k = self.scale_mul(k, self.scale_factor)
+        bsz, head_num, seq_len, head_dim = q.shape
+        _, k_head_num, _, _ = k.shape
+        _, v_head_num, _, _ = v.shape
+        if head_num != k_head_num or head_num != v_head_num:
+            raise ValueError(
+                "the head_num of query, key and value must be the same, "
+                "If different head_num are used, users need to change themselves to be same by tile.")
+
+        if self.enable_dropout:
+            drop_mask_bits = self.drop_gen_mask((bsz, head_num, seq_len, seq_len), self.keep_prob)
+            tensor_shape = Tensor((bsz, head_num, seq_len, seq_len), mstype.int32)
+            ones = self.fill_v2(tensor_shape, self.tensor_one)
+            ones = self.depend(ones, q)
+            drop_mask = self.do_dropout(ones, drop_mask_bits, self.keep_prob)
+        else:
+            drop_mask = None
+        o, _ = self.flash_attention(q, k, v, attn_mask, drop_mask, alibi_mask)
+        return o
 
 class LLamaAttention(nn.Cell):
     r"""
@@ -106,7 +283,11 @@ class LLamaAttention(nn.Cell):
                  dim: int = 512,
                  n_heads: int = 8,
                  n_kv_heads: Optional[int] = None,
+                 mup_width_base=-1,
+                 init_std=0.01,
                  compute_dtype=mstype.float16,
+                 norm_eps: float = 1e-5,
+                 layernorm_compute_dtype=mstype.float32,
                  softmax_compute_dtype=mstype.float32,
                  rotary_dtype=mstype.float32,
                  param_init_type=mstype.float32,
@@ -114,6 +295,8 @@ class LLamaAttention(nn.Cell):
                  use_flash_attention=False,
                  compute_in_2d=False,
                  use_past_shard=False,
+                 qkv_bias=False,
+                 qk_norm=False,
                  parallel_config=TransformerOpParallelConfig()):
         super().__init__()
         self.seq_length = seq_length
@@ -128,7 +311,7 @@ class LLamaAttention(nn.Cell):
         self.is_first_iteration = True
         self.use_past = use_past
         self.compute_in_2d = compute_in_2d
-        self.use_flash_attention = use_flash_attention and FLASHATTENTION_VALID
+        self.use_flash_attention = use_flash_attention
 
         if self.hidden_size % self.n_head != 0:
             raise ValueError("For 'MultiHeadAttention', the class variable 'hidden_size' must be a multiple "
@@ -154,30 +337,50 @@ class LLamaAttention(nn.Cell):
         self.cast_attn = P.Cast()
         self.tile_kv = P.Tile()
 
+        sigma = init_std
+        if mup_width_base > 0:
+            ratio = self.hidden_size / mup_width_base
+            sigma = sigma / math.sqrt(ratio)
+
+        
+        dp = parallel_config.data_parallel
+        mp = parallel_config.model_parallel
+        self.qk_norm = qk_norm
+        if self.qk_norm:
+            qkv_bias = False
+            self.q_norm = LlamaRMSNorm(self.head_dim, norm_eps, compute_type=layernorm_compute_dtype)
+            self.k_norm = LlamaRMSNorm(self.head_dim, norm_eps, compute_type=layernorm_compute_dtype)
+            self.q_norm.shard((dp, 1, 1, 1))
+            self.k_norm.shard((dp, 1, 1, 1))
+            self.q_norm.recompute()
+            self.k_norm.recompute()
+
         self.apply_rotary_emb = LlamaRotaryEmbedding(self.head_dim, rotary_dtype)
         self.wo = Linear(in_channels=self.hidden_size,
                          out_channels=self.hidden_size,
                          has_bias=False,
                          compute_dtype=compute_dtype,
+                         weight_init=Normal(sigma=sigma, mean=0),
                          param_init_type=param_init_type)
         self.wq = Linear(self.hidden_size,
                          self.hidden_size,
-                         has_bias=False,
+                         has_bias=qkv_bias,
                          compute_dtype=compute_dtype,
+                         weight_init=Normal(sigma=sigma, mean=0),
                          param_init_type=param_init_type)
         self.wk = Linear(self.hidden_size,
                          self.n_kv_head * self.head_dim,
-                         has_bias=False,
+                         has_bias=qkv_bias,
                          compute_dtype=compute_dtype,
+                         weight_init=Normal(sigma=sigma, mean=0),
                          param_init_type=param_init_type)
         self.wv = Linear(self.hidden_size,
                          self.n_kv_head * self.head_dim,
-                         has_bias=False,
+                         has_bias=qkv_bias,
                          compute_dtype=compute_dtype,
+                         weight_init=Normal(sigma=sigma, mean=0),
                          param_init_type=param_init_type)
 
-        dp = parallel_config.data_parallel
-        mp = parallel_config.model_parallel
         if not (_get_parallel_mode() in (ParallelMode.AUTO_PARALLEL,) and _is_sharding_propagation()):
             self.transpose.shard(((dp, 1, mp, 1),))
             self.merger_head_transpose.shard(((dp, mp, 1, 1),))
@@ -206,10 +409,18 @@ class LLamaAttention(nn.Cell):
                 self.batch_matmul.recompute()
 
         if self.use_flash_attention:
-            self.flash_attention = FlashAttention(self.head_dim, dp=dp, mp=mp, next_block_num=0,
-                                                  high_precision=(softmax_compute_dtype == mstype.float32))
-            if not (_get_parallel_mode() in (ParallelMode.AUTO_PARALLEL,) and _is_sharding_propagation()):
-                self.flash_attention.shard(((dp, mp, 1, 1), (dp, mp, 1, 1), (dp, mp, 1, 1), (dp, 1, 1), ()))
+            self.flash_attention = FlashAttention(head_dim=self.head_dim,
+                                                  prev_block_num=65536,
+                                                  next_block_num=0,
+                                                  dp=parallel_config.data_parallel,
+                                                  mp=parallel_config.model_parallel)
+            q_shard_stgy = (dp, mp, 1, 1)
+            k_shard_stgy = (dp, mp, 1, 1)
+            v_shard_stgy = (dp, mp, 1, 1)
+            attn_mask_shard_stgy = (dp, 1, 1)
+            in_stgy = (q_shard_stgy, k_shard_stgy, v_shard_stgy, attn_mask_shard_stgy)
+            self.flash_attention.shard(in_stgy)
+
             if parallel_config.recompute.select_recompute:
                 self.flash_attention.recompute()
 
@@ -242,6 +453,9 @@ class LLamaAttention(nn.Cell):
                                  self.n_kv_head, self.head_dim))
         value = self.reshape(value, (-1, self._get_seq_length_under_incremental(self.seq_length),
                                      self.n_kv_head, self.head_dim))
+        if self.qk_norm:
+            query = self.q_norm(query)
+            key = self.k_norm(key)
         # [bs, seq/1, n_head/n_kv_head, head_dim]
         query = self.transpose(query, (0, 2, 1, 3))
         key = self.transpose(key, (0, 2, 1, 3))
@@ -359,6 +573,267 @@ class LLamaAttention(nn.Cell):
         # [bs, seq/1, hidden_dim] or [bs * seq/1, hidden_dim]
         return attention_merge
 
+class LLamaMLAAttention(nn.Cell):
+    def __init__(self,
+                 batch_size,
+                 seq_length,
+                 dim: int = 512,
+                 n_heads: int = 8,
+                 mla_multiplier: int = 4,
+                 compute_dtype=mstype.float16,
+                 softmax_compute_dtype=mstype.float32,
+                 rotary_dtype=mstype.float32,
+                 param_init_type=mstype.float32,
+                 use_past=False,
+                 use_flash_attention=False,
+                 compute_in_2d=False,
+                 use_past_shard=False,
+                 parallel_config=TransformerOpParallelConfig()):
+        super().__init__()
+        self.seq_length = seq_length
+        self.hidden_size = dim
+        self.n_head = n_heads
+        self.head_dim = dim // n_heads
+        self.lora_size = self.head_dim * mla_multiplier
+
+        self.dtype = compute_dtype
+        self.softmax_dtype = softmax_compute_dtype
+        self.is_first_iteration = True
+        self.use_past = use_past
+        self.compute_in_2d = compute_in_2d
+        self.use_flash_attention = use_flash_attention and FLASHATTENTION_VALID
+
+        if self.hidden_size % self.n_head != 0:
+            raise ValueError("For 'MultiHeadAttention', the class variable 'hidden_size' must be a multiple "
+                             "of 'n_head', but got the hidden_size is {} and the n_head is {}."
+                             .format(self.hidden_size, self.n_head))
+
+        self.inv_norm_factor = Tensor(1.0 / math.sqrt(self.head_dim), dtype=compute_dtype)
+
+        self.reshape = P.Reshape()
+        self.transpose = P.Transpose()
+        self.merger_head_transpose = P.Transpose()
+        self.batch_matmul = P.BatchMatMul()
+        self.batch_matmul_q_k = P.BatchMatMul(transpose_b=True)
+        self.mul = P.Mul()
+        self.add = P.Add()
+        self.softmax = nn.Softmax().to_float(softmax_compute_dtype)
+        self.cast = P.Cast()
+        self.cast_attn = P.Cast()
+        self.tile_kv = P.Tile()
+
+        self.apply_rotary_emb = LlamaRotaryEmbedding(self.head_dim, rotary_dtype)
+
+        self.q_proj_down = Linear(in_channels=self.hidden_size,
+                                  out_channels=self.lora_size,
+                                  has_bias=False,
+                                  compute_dtype=compute_dtype,
+                                  param_init_type=param_init_type)
+        self.q_proj_up = Linear(in_channels=self.lora_size,
+                                out_channels=self.hidden_size,
+                                has_bias=False,
+                                compute_dtype=compute_dtype,
+                                param_init_type=param_init_type)
+        self.k_proj_down = Linear(in_channels=self.hidden_size,
+                                  out_channels=self.lora_size,
+                                  has_bias=False,
+                                  compute_dtype=compute_dtype,
+                                  param_init_type=param_init_type)
+        self.k_proj_up = Linear(in_channels=self.lora_size,
+                                out_channels=self.hidden_size,
+                                has_bias=False,
+                                compute_dtype=compute_dtype,
+                                param_init_type=param_init_type)
+        self.v_proj_down = Linear(in_channels=self.hidden_size,
+                                  out_channels=self.lora_size,
+                                  has_bias=False,
+                                  compute_dtype=compute_dtype,
+                                  param_init_type=param_init_type)
+        self.v_proj_up = Linear(in_channels=self.lora_size,
+                                out_channels=self.hidden_size,
+                                has_bias=False,
+                                compute_dtype=compute_dtype,
+                                param_init_type=param_init_type)
+
+        self.wo = Linear(in_channels=self.hidden_size,
+                         out_channels=self.hidden_size,
+                         has_bias=False,
+                         compute_dtype=compute_dtype,
+                         param_init_type=param_init_type)
+
+        dp = parallel_config.data_parallel
+        mp = parallel_config.model_parallel
+        if not (_get_parallel_mode() in (ParallelMode.AUTO_PARALLEL,) and _is_sharding_propagation()):
+            self.transpose.shard(((dp, 1, mp, 1),))
+            self.merger_head_transpose.shard(((dp, mp, 1, 1),))
+            self.batch_matmul_q_k.shard(((dp, mp, 1, 1), (dp, mp, 1, 1)))
+            self.batch_matmul.shard(((dp, mp, 1, 1), (dp, mp, 1, 1)))
+            self.mul.shard(((dp, mp, 1, 1), ()))
+            self.add.shard(((dp, 1, 1, 1), (dp, mp, 1, 1)))
+            self.softmax.softmax.shard(((dp, mp, 1, 1),))
+            self.tile_kv.shard(((dp * mp, 1, 1, 1),))
+
+            self.apply_rotary_emb.shard((dp, mp, 1, 1))
+            self.q_proj_down.shard(((dp, 1), (mp, 1)))
+            self.q_proj_up.shard(((dp, 1), (mp, 1)))
+            self.k_proj_down.shard(((dp, 1), (mp, 1)))
+            self.k_proj_up.shard(((dp, 1), (mp, 1)))
+            self.v_proj_down.shard(((dp, 1), (mp, 1)))
+            self.v_proj_up.shard(((dp, 1), (mp, 1)))
+            if parallel_config.use_seq_parallel and self.is_first_iteration:
+                self.wo.shard(((dp, mp), (1, mp)), out_strategy_matmul=((dp * mp, 1),))
+            if parallel_config.recompute.select_recompute:
+                self.apply_rotary_emb.recompute()
+                self.tile_kv.recompute()
+                self.batch_matmul_q_k.recompute()
+                self.mul.recompute()
+                self.add.recompute()
+                self.cast_attn.recompute()
+                self.softmax.softmax.recompute()
+                self.batch_matmul.recompute()
+
+        if self.use_flash_attention:
+            self.flash_attention = FlashAttention(self.head_dim, dp=dp, mp=mp, next_block_num=0,
+                                                  high_precision=(softmax_compute_dtype == mstype.float32))
+            if not (_get_parallel_mode() in (ParallelMode.AUTO_PARALLEL,) and _is_sharding_propagation()):
+                self.flash_attention.shard(((dp, mp, 1, 1), (dp, mp, 1, 1), (dp, mp, 1, 1), (dp, 1, 1), ()))
+            if parallel_config.recompute.select_recompute:
+                self.flash_attention.recompute()
+
+        if self.use_past:
+            # operators used for state reuse
+            seq_range = np.arange(seq_length).reshape(1, 1, -1)
+            self.range = Tensor(np.tile(seq_range, (batch_size, 1, 1)), mstype.int32)
+            self.expand_dims = P.ExpandDims().shard(((dp, 1, 1),))
+            self.add_past = P.Add().shard(((dp, 1, 1, 1), (dp, 1, 1, 1)))
+            self.equal = P.Equal().shard(((dp, 1, 1), (dp, 1, 1)))
+            self.less = P.Less().shard(((dp, 1, 1), (dp, 1, 1)))
+            self.mul_past = P.Mul().shard(((dp, 1, 1, 1), (dp, 1, 1, 1)))
+            if use_past_shard:
+                self.add_past.shard(((dp, mp, 1, 1), (dp, mp, 1, 1)))
+                self.mul_past.shard(((dp, mp, 1, 1), (dp, 1, 1, 1)))
+
+    def construct(self, x: Tensor, freqs_cis: Tuple[Tensor, Tensor], mask=None,
+                  key_past=None, value_past=None, batch_valid_length=None):
+        """Forward process of the MultiHeadAttention"""
+        ori_dtype = x.dtype
+        # [bs, seq/1, hidden_dim] or [bs * seq/1, hidden_dim]
+        x = self.reshape(x, (-1, x.shape[-1]))
+        # [bs * seq/1, hidden_dim]
+        query = self.cast(self.q_proj_up(self.q_proj_down(x)), self.dtype)  # dp, 1 -> dp, mp
+        key = self.cast(self.k_proj_up(self.k_proj_down(x)), self.dtype)    # dp, 1 -> dp, mp
+        value = self.cast(self.v_proj_up(self.v_proj_down(x)), self.dtype)  # dp, 1 -> dp, mp
+        query = self.reshape(query, (-1, self._get_seq_length_under_incremental(self.seq_length),
+                                     self.n_head, self.head_dim))
+        key = self.reshape(key, (-1, self._get_seq_length_under_incremental(self.seq_length),
+                                 self.n_head, self.head_dim))
+        value = self.reshape(value, (-1, self._get_seq_length_under_incremental(self.seq_length),
+                                     self.n_head, self.head_dim))
+        # [bs, seq/1, n_head/n_kv_head, head_dim]
+        query = self.transpose(query, (0, 2, 1, 3))
+        key = self.transpose(key, (0, 2, 1, 3))
+        value = self.transpose(value, (0, 2, 1, 3))
+        # [bs, n_head/n_kv_head, seq/1, head_dim]
+        query, key = self.apply_rotary_emb(query, key, freqs_cis) # dp, mp, 1, 1
+        # kv cache: [bs, n_kv_head, 1, head_dim] -> [bs, n_kv_head, seq, head_dim]
+        key_present = key
+        value_present = value
+        if self.use_past:
+            # The first graph with the input size of (bs, seq_length)
+            if self.is_first_iteration:
+                # Get the valid input length without padding
+                valid_length_vector = (
+                    self.less(self.range, batch_valid_length.view(-1, 1, 1))).astype(self.dtype)
+                # Cover the key and value numbers corresponding to the padding position
+                key_present = self.mul_past(key, self.expand_dims(valid_length_vector, 3))
+                value_present = self.mul_past(value, self.expand_dims(valid_length_vector, 3))
+            # The second graph with the inpus size of (bs, 1)
+            else:
+                # Get the current token position index
+                valid_length = batch_valid_length - 1
+                valid_length = self.reshape(valid_length, (-1, 1, 1))
+                valid_length_vector = (self.equal(self.range, valid_length)).astype(self.dtype)
+                # Pad the key and value to seq_length with only the position index not zero
+                current_key = self.mul_past(key, self.expand_dims(valid_length_vector, 3))
+                current_value = self.mul_past(value, self.expand_dims(valid_length_vector, 3))
+                # Concat the previous saved state and current state
+                key = self.add_past(key_past, current_key)
+                value = self.add_past(value_past, current_value)
+                # Update key_present and value_present for state update
+                key_present = key
+                value_present = value
+
+        layer_present = (key_present, value_present)
+        # kv share: [bs, n_kv_head, seq, head_dim] -> [bs, n_head, seq, head_dim]
+        # q, k, v: [bs, n_head, seq/1, head_dim], [bs, n_head, seq, head_dim], [bs, n_head, seq, head_dim]
+        if self.use_flash_attention:
+            attention = self.flash_attention(query, key, value, mask)
+            attention = self._merge_heads(attention)
+        else:
+            attention = self._attn(query, key, value, mask)
+        # [bs, seq/1, hidden_dim] or [bs * seq/1, hidden_dim]
+        output = self.wo(attention) # dp, mp -> dp, 1 / dp * mp, 1
+        output = self.cast(output, ori_dtype)
+
+        return output, layer_present
+
+    def _get_seq_length_under_incremental(self, length):
+        r"""Return the length of the tensor.
+            For the incremental prediction, the seq length for the input is 1.
+        """
+        if self.use_past and not self.is_first_iteration:
+            return 1
+        return length
+
+    def _merge_heads(self, x):
+        """
+        convert a 4d input to a 2d or 3d output
+
+        Inputs:
+            x: input tensor
+
+        Output:
+            x_merge: the 2d output
+        """
+        # [bs, n_head, seq/1, head_dim]
+        x = self.merger_head_transpose(x, (0, 2, 1, 3)) # dp,mp,1,1 -> dp,1,mp,1
+        # [bs, seq/1, n_head, head_dim]
+        x_shape = x.shape
+        if self.compute_in_2d:
+            # [bs * seq/1, hidden_dim]
+            new_shape = (-1, x_shape[-2] * x_shape[-1])
+        else:
+            # [bs, seq/1, hidden_dim]
+            new_shape = (x_shape[0], x_shape[1], -1)
+        x_merge = self.reshape(x, new_shape)
+        return x_merge
+
+    def _attn(self, query, key, value, mask):
+        """
+        Get the weighted score along the seq_length
+
+        Inputs:
+            query: the query matrix
+            key: the key matrix
+            value: the value matrix
+            mask: the attention mask adder matrix with shape (batch_size,
+            1, seq_length, seq_length)
+        Outputs:
+            weighted_values: Tensor, the weighted sum scores
+        """
+        # q, k: [bs, n_head, seq/1, head_dim], [bs, n_head, seq, head_dim]
+        score = self.batch_matmul_q_k(query, key)
+        # score: [bs, n_head, seq/1, seq]
+        score = self.mul(score, self.inv_norm_factor)
+        score = self.add(mask, score)
+
+        attention_probs = self.softmax(self.cast_attn(score, self.softmax_dtype))
+        # score, v: [bs, n_head, seq/1, seq], [bs, n_head, seq, head_dim]
+        weighted_values = self.batch_matmul(self.cast(attention_probs, self.dtype), value)
+        # [bs, n_head, seq/1, head_dim]
+        attention_merge = self._merge_heads(weighted_values)
+        # [bs, seq/1, hidden_dim] or [bs * seq/1, hidden_dim]
+        return attention_merge
 
 class LLamaDecodeLayer(nn.Cell):
     r"""
@@ -423,11 +898,13 @@ class LLamaDecodeLayer(nn.Cell):
                  batch_size,
                  seq_length,
                  layer_id,
+                 layer_num,
                  dim: int = 512,
                  n_heads: int = 8,
                  multiple_of: int = 256,
                  n_kv_heads: Optional[int] = None,
                  ffn_dim_multiplier: Optional[int] = None,
+                 mla_multiplier: Optional[int] = None,
                  norm_eps: float = 1e-5,
                  compute_dtype=mstype.float16,
                  layernorm_compute_dtype=mstype.float32,
@@ -438,6 +915,11 @@ class LLamaDecodeLayer(nn.Cell):
                  use_flash_attention=False,
                  compute_in_2d=False,
                  use_past_shard=False,
+                 qk_norm=False,
+                 qkv_bias=False,
+                 mup_width_base=-1,
+                 use_sandwich_norm=False,
+                 init_std=0.01,
                  parallel_config=TransformerOpParallelConfig()):
         super().__init__()
         if batch_size or use_past:
@@ -458,29 +940,60 @@ class LLamaDecodeLayer(nn.Cell):
         self.compute_in_2d = compute_in_2d
         self.key_past = None
         self.value_past = None
+        self.depth_mul = P.Mul()
 
         self.reshape = P.Reshape()
         self.add = P.Add()
         self.attention_norm = LlamaRMSNorm(self.hidden_size, norm_eps, compute_type=layernorm_compute_dtype)
         self.ffn_norm = LlamaRMSNorm(self.hidden_size, norm_eps, compute_type=layernorm_compute_dtype)
-        self.attention = LLamaAttention(batch_size=batch_size,
-                                        seq_length=seq_length,
-                                        dim=dim,
-                                        n_heads=n_heads,
-                                        n_kv_heads=n_kv_heads,
-                                        compute_dtype=compute_dtype,
-                                        softmax_compute_dtype=softmax_compute_dtype,
-                                        rotary_dtype=rotary_dtype,
-                                        param_init_type=param_init_type,
-                                        use_past=use_past,
-                                        use_flash_attention=use_flash_attention,
-                                        compute_in_2d=compute_in_2d,
-                                        use_past_shard=use_past_shard,
-                                        parallel_config=parallel_config)
+        self.use_sandwich_norm = use_sandwich_norm
+        if self.use_sandwich_norm:
+            self.post_attention_norm = LlamaRMSNorm(self.hidden_size, norm_eps, compute_type=layernorm_compute_dtype)
+            self.post_ffn_norm = LlamaRMSNorm(self.hidden_size, norm_eps, compute_type=layernorm_compute_dtype)
+        
+        if mla_multiplier is None:
+            self.attention = LLamaAttention(batch_size=batch_size,
+                                            seq_length=seq_length,
+                                            dim=dim,
+                                            n_heads=n_heads,
+                                            n_kv_heads=n_kv_heads,
+                                            mup_width_base=mup_width_base,
+                                            init_std=init_std,
+                                            norm_eps=norm_eps,
+                                            compute_dtype=compute_dtype,
+                                            layernorm_compute_dtype=layernorm_compute_dtype,
+                                            softmax_compute_dtype=softmax_compute_dtype,
+                                            rotary_dtype=rotary_dtype,
+                                            param_init_type=param_init_type,
+                                            use_past=use_past,
+                                            use_flash_attention=use_flash_attention,
+                                            compute_in_2d=compute_in_2d,
+                                            use_past_shard=use_past_shard,
+                                            qk_norm=qk_norm,
+                                            qkv_bias=qkv_bias,
+                                            parallel_config=parallel_config)
+        else:
+            self.attention = LLamaMLAAttention(batch_size=batch_size,
+                                               seq_length=seq_length,
+                                               dim=dim,
+                                               n_heads=n_heads,
+                                               compute_dtype=compute_dtype,
+                                               mla_multiplier=mla_multiplier,
+                                               softmax_compute_dtype=softmax_compute_dtype,
+                                               rotary_dtype=rotary_dtype,
+                                               param_init_type=param_init_type,
+                                               use_past=use_past,
+                                               use_flash_attention=use_flash_attention,
+                                               compute_in_2d=compute_in_2d,
+                                               use_past_shard=use_past_shard,
+                                               parallel_config=parallel_config)
+
         self.feed_forward = LlamaFeedForward(dim=self.hidden_size,
                                              hidden_dim=4 * self.hidden_size,
                                              multiple_of=multiple_of,
                                              ffn_dim_multiplier=ffn_dim_multiplier,
+                                             mup_width_base=mup_width_base,
+                                             init_std=init_std,
                                              compute_dtype=compute_dtype,
                                              param_init_type=param_init_type)
 
@@ -492,21 +1005,38 @@ class LLamaDecodeLayer(nn.Cell):
                 self.add.shard(((dp, 1), (dp, 1)))
                 self.attention_norm.shard((dp, 1))
                 self.ffn_norm.shard((dp, 1))
+                self.depth_mul.shard(((dp, 1), (1,)))
+                if self.use_sandwich_norm:
+                    self.post_attention_norm.shard((dp, 1))
+                    self.post_ffn_norm.shard((dp, 1))
             else:
                 self.add.shard(((dp, 1, 1), (dp, 1, 1)))
                 self.attention_norm.shard((dp, 1, 1))
                 self.ffn_norm.shard((dp, 1, 1))
                 self.feed_forward.mul.shard(((dp, 1, mp), (dp, 1, mp)))
+                self.depth_mul.shard(((dp, 1, 1), (1,)))
+                if self.use_sandwich_norm:
+                    self.post_attention_norm.shard((dp, 1, 1))
+                    self.post_ffn_norm.shard((dp, 1, 1))
 
         if parallel_config.use_seq_parallel and self.is_first_iteration:
             if self.compute_in_2d:
                 self.add.shard(((dp * mp, 1), (dp * mp, 1)))
                 self.attention_norm.shard((dp * mp, 1))
                 self.ffn_norm.shard((dp * mp, 1))
+                self.depth_mul.shard(((dp * mp, 1), (1,)))
+                if self.use_sandwich_norm:
+                    self.post_attention_norm.shard((dp * mp, 1))
+                    self.post_ffn_norm.shard((dp * mp, 1))
             else:
                 self.add.shard(((dp, mp, 1), (dp, mp, 1)))
                 self.attention_norm.shard((dp, mp, 1))
                 self.ffn_norm.shard((dp, mp, 1))
+                self.depth_mul.shard(((dp, mp, 1), (1,)))
+                if self.use_sandwich_norm:
+                    self.post_attention_norm.shard((dp, mp, 1))
+                    self.post_ffn_norm.shard((dp, mp, 1))
+            
             self.feed_forward.w2.shard(((dp, mp), (1, mp)), out_strategy_matmul=((dp * mp, 1),))
 
         if self.use_past:
@@ -543,6 +1073,8 @@ class LLamaDecodeLayer(nn.Cell):
         # [bs, seq/1, hidden_dim] or [bs * seq/1, hidden_dim]
         h, layer_present = self.attention(input_x, freqs_cis, mask,
                                           self.key_past, self.value_past, batch_valid_length)
+        if self.use_sandwich_norm:
+            h = self.post_attention_norm(h)
         h = self.add(x, h)
         ffn_norm = self.ffn_norm(h)
         # [bs, seq/1, hidden_dim] or [bs * seq/1, hidden_dim]
@@ -566,6 +1098,8 @@ class LLamaDecodeLayer(nn.Cell):
         ffn_out = ops.depend(ffn_out, value_update)
         ffn_out = ops.depend(ffn_out, key_update)
         # [bs, seq/1, hidden_dim] or [bs * seq/1, hidden_dim]
+        if self.use_sandwich_norm:
+            ffn_out = self.post_ffn_norm(ffn_out)
         out = self.add(h, ffn_out)
         return out, layer_present
 

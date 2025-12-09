@@ -28,7 +28,9 @@ from mindformers.tools.register import MindFormerRegister, MindFormerModuleType
 __all__ = [
     'LearningRateWiseLayer', 'WarmUpDecayLR', 'ConstantWarmUpLR',
     'LinearWithWarmUpLR', 'CosineWithWarmUpLR',
-    'CosineWithRestartsAndWarmUpLR', 'PolynomialWithWarmUpLR']
+    'CosineWithRestartsAndWarmUpLR', 'PolynomialWithWarmUpLR',
+    'WarmUpStableDecayLR', 'WarmUpCosineDecayLR', 'WarmUpStableExpDecayLR',
+    'WarmUpStablePowerDecayLR', 'WarmUpStableSqrtDecayLR', 'WIDSqrtLR']
 
 
 @MindFormerRegister.register(MindFormerModuleType.LR)
@@ -245,3 +247,218 @@ class WarmUpDecayLR(LearningRateSchedule):
         else:
             lr = decay_lr
         return lr
+
+@MindFormerRegister.register(MindFormerModuleType.LR)
+class WarmUpStableDecayLR(LearningRateSchedule):
+    def __init__(self, learning_rate: float, warmup_steps: int, total_steps: int, decay_last_steps: int,
+                 lr_end: float = 0., warmup_lr_init: float = 0.):
+        super(WarmUpStableDecayLR, self).__init__()
+        warmup_steps = max(1, warmup_steps)
+
+        decay_steps = max(1, total_steps - decay_last_steps)
+        self.decay_last_steps = decay_last_steps
+        self.decay_start_step_idx = Tensor(decay_steps, mstype.float32)
+
+        self.learning_rate = learning_rate
+        self.lr_end = lr_end
+        self.warmup_lr_init = Tensor(warmup_lr_init, mstype.float32)
+        self.total_steps = Tensor(total_steps, mstype.float32)
+        self.warmup_steps = Tensor(warmup_steps, mstype.float32)
+        self.greater = P.Greater()
+        self.mul = P.Mul()
+        self.cast = P.Cast()
+        print(f"use WSD scheduler total: {total_steps}, warmup: {warmup_steps}, decay: {decay_last_steps}")
+
+    def construct(self, global_step):
+        """compute current step lr."""
+        if self.greater(self.warmup_steps, global_step):
+            percent = global_step / self.warmup_steps
+            learning_rate = self.warmup_lr_init + self.learning_rate * percent
+        elif self.greater(global_step, self.decay_start_step_idx):
+            grad = Tensor((self.lr_end - self.learning_rate), mstype.float32) / self.decay_last_steps
+            learning_rate = (global_step - self.decay_start_step_idx) * grad + Tensor(self.learning_rate, mstype.float32)
+        else:
+            learning_rate = Tensor(self.learning_rate, mstype.float32)
+        return learning_rate
+
+@MindFormerRegister.register(MindFormerModuleType.LR)
+class WarmUpCosineDecayLR(LearningRateSchedule):
+    def __init__(self, learning_rate: float, warmup_steps: int, total_steps: int, decay_last_steps: int, lr_middle: float = 0.,
+                 lr_end: float = 0., warmup_lr_init: float = 0.):
+        super(WarmUpCosineDecayLR, self).__init__()
+        warmup_steps = max(1, warmup_steps)
+        
+        self.warmup_steps = Tensor(warmup_steps, mstype.float32)
+        decay_steps = max(1, total_steps - decay_last_steps)
+        self.decay_last_steps = decay_last_steps
+        self.decay_start_step_idx = Tensor(decay_steps, mstype.float32)
+        self.cosine_steps = Tensor(decay_steps - warmup_steps, mstype.float32)
+        
+        self.zero_constant = Tensor(0.0, mstype.float32)
+        self.num_cycles = 0.5
+        self.learning_rate = learning_rate
+        self.lr_end = lr_end
+        self.lr_middle = lr_middle
+        self.warmup_lr_init = Tensor(warmup_lr_init, mstype.float32)
+        self.total_steps = Tensor(total_steps, mstype.float32)
+        
+        self.greater = P.Greater()
+        self.mul = P.Mul()
+        self.max = P.Maximum()
+        self.cast = P.Cast()
+        self.cos = P.Cos()
+        self.math_pi = math.pi
+        print(f"use WSD cosine scheduler total: {total_steps}, warmup: {warmup_steps}, decay: {decay_last_steps}, learning_rate: {learning_rate}, lr_middle: {lr_middle}, lr_end: {lr_end}")
+
+    def construct(self, global_step):
+        """compute current step lr."""
+        if self.greater(self.warmup_steps, global_step):
+            percent = global_step / self.warmup_steps
+            learning_rate = self.warmup_lr_init + self.learning_rate * percent
+        elif self.greater(self.decay_start_step_idx, global_step):
+            progress = (global_step - self.warmup_steps) / self.cosine_steps
+            percent = self.max(
+                self.zero_constant, 0.5 * (1.0 + self.cos(self.math_pi * self.num_cycles * 2.0 * progress)))
+            learning_rate = self.lr_middle + (self.learning_rate - self.lr_middle) * percent            
+        else:
+            grad = (self.lr_end - self.lr_middle) / self.decay_last_steps
+            learning_rate = (global_step - self.decay_start_step_idx) * grad + self.lr_middle
+        return learning_rate
+
+
+@MindFormerRegister.register(MindFormerModuleType.LR)
+class WarmUpStableExpDecayLR(LearningRateSchedule):
+    def __init__(self, learning_rate: float, warmup_steps: int, total_steps: int, decay_last_steps: int,
+                 lr_end: float = 0., warmup_lr_init: float = 0.):
+        super(WarmUpStableExpDecayLR, self).__init__()
+        warmup_steps = max(1, warmup_steps)
+
+        decay_steps = max(1, total_steps - decay_last_steps)
+        self.decay_last_steps = decay_last_steps
+        self.decay_start_step_idx = Tensor(decay_steps, mstype.float32)
+
+        self.learning_rate = learning_rate
+        self.lr_end = lr_end
+        self.warmup_lr_init = Tensor(warmup_lr_init, mstype.float32)
+        self.total_steps = Tensor(total_steps, mstype.float32)
+        self.warmup_steps = Tensor(warmup_steps, mstype.float32)
+        self.greater = P.Greater()
+        self.mul = P.Mul()
+        self.cast = P.Cast()
+        print(f"use WSD scheduler total: {total_steps}, warmup: {warmup_steps}, decay: {decay_last_steps}")
+
+    def construct(self, global_step):
+        """compute current step lr."""
+        if self.greater(self.warmup_steps, global_step):
+            percent = global_step / self.warmup_steps
+            learning_rate = self.warmup_lr_init + self.learning_rate * percent
+        elif self.greater(global_step, self.decay_start_step_idx):
+            ratio = (global_step - self.decay_start_step_idx) / (self.decay_last_steps)
+            learning_rate = self.learning_rate ** (1 - ratio) * self.lr_end ** (ratio)
+        else:
+            learning_rate = Tensor(self.learning_rate, mstype.float32)
+        return learning_rate
+
+@MindFormerRegister.register(MindFormerModuleType.LR)
+class WarmUpStablePowerDecayLR(LearningRateSchedule):
+    def __init__(self, learning_rate: float, warmup_steps: int, total_steps: int, decay_last_steps: int,
+                 lr_end: float = 0., warmup_lr_init: float = 0.):
+        super(WarmUpStablePowerDecayLR, self).__init__()
+        warmup_steps = max(1, warmup_steps)
+
+        decay_steps = max(1, total_steps - decay_last_steps)
+        self.decay_last_steps = decay_last_steps
+        self.decay_start_step_idx = Tensor(decay_steps, mstype.float32)
+
+        self.learning_rate = learning_rate
+        self.lr_end = lr_end
+        self.warmup_lr_init = Tensor(warmup_lr_init, mstype.float32)
+        self.total_steps = Tensor(total_steps, mstype.float32)
+        self.warmup_steps = Tensor(warmup_steps, mstype.float32)
+        self.greater = P.Greater()
+        self.mul = P.Mul()
+        self.cast = P.Cast()
+        print(f"use WSD scheduler total: {total_steps}, warmup: {warmup_steps}, decay: {decay_last_steps}")
+
+    def construct(self, global_step):
+        """compute current step lr."""
+        if self.greater(self.warmup_steps, global_step):
+            percent = global_step / self.warmup_steps
+            learning_rate = self.warmup_lr_init + self.learning_rate * percent
+        elif self.greater(global_step, self.decay_start_step_idx):
+            ratio = (global_step - self.decay_start_step_idx) / (self.decay_last_steps)
+            ratio = (1 - ratio) ** 1.5
+            learning_rate = self.learning_rate * ratio + self.lr_end * (1 - ratio)
+        else:
+            learning_rate = Tensor(self.learning_rate, mstype.float32)
+        return learning_rate
+
+@MindFormerRegister.register(MindFormerModuleType.LR)
+class WarmUpStableSqrtDecayLR(LearningRateSchedule):
+    def __init__(self, learning_rate: float, warmup_steps: int, total_steps: int, decay_last_steps: int,
+                 lr_end: float = 0., warmup_lr_init: float = 0.):
+        super(WarmUpStableSqrtDecayLR, self).__init__()
+        warmup_steps = max(1, warmup_steps)
+
+        decay_steps = max(1, total_steps - decay_last_steps)
+        self.decay_last_steps = decay_last_steps
+        self.decay_start_step_idx = Tensor(decay_steps, mstype.float32)
+
+        self.learning_rate = learning_rate
+        self.lr_end = lr_end
+        self.warmup_lr_init = Tensor(warmup_lr_init, mstype.float32)
+        self.total_steps = Tensor(total_steps, mstype.float32)
+        self.warmup_steps = Tensor(warmup_steps, mstype.float32)
+        self.greater = P.Greater()
+        self.mul = P.Mul()
+        self.cast = P.Cast()
+        print(f"use WSD scheduler total: {total_steps}, warmup: {warmup_steps}, decay: {decay_last_steps}")
+
+    def construct(self, global_step):
+        """compute current step lr."""
+        if self.greater(self.warmup_steps, global_step):
+            percent = global_step / self.warmup_steps
+            learning_rate = self.warmup_lr_init + self.learning_rate * percent
+        elif self.greater(global_step, self.decay_start_step_idx):
+            ratio = (global_step - self.decay_start_step_idx) / (self.decay_last_steps)
+            ratio = ratio ** 0.5
+            learning_rate = self.learning_rate * (1 - ratio) + self.lr_end * (ratio)
+        else:
+            learning_rate = Tensor(self.learning_rate, mstype.float32)
+        return learning_rate
+
+@MindFormerRegister.register(MindFormerModuleType.LR)
+class WIDSqrtLR(LearningRateSchedule):
+    def __init__(self, learning_rate: float, warmup_steps: int, total_steps: int, decay_last_steps: int,
+                 lr_middle: float = 0., lr_end: float = 0., warmup_lr_init: float = 0.):
+        super(WIDSqrtLR, self).__init__()
+        warmup_steps = max(1, warmup_steps)
+
+        decay_steps = max(1, total_steps - decay_last_steps)
+        self.decay_last_steps = decay_last_steps
+        self.decay_start_step_idx = Tensor(decay_steps, mstype.float32)
+
+        self.learning_rate = learning_rate
+        self.lr_middle = lr_middle
+        self.lr_end = lr_end
+        self.warmup_lr_init = Tensor(warmup_lr_init, mstype.float32)
+        self.total_steps = Tensor(total_steps, mstype.float32)
+        self.warmup_steps = Tensor(warmup_steps, mstype.float32)
+        self.greater = P.Greater()
+        self.mul = P.Mul()
+        self.cast = P.Cast()
+        print(f"use WSD scheduler total: {total_steps}, warmup: {warmup_steps}, decay: {decay_last_steps}")
+
+    def construct(self, global_step):
+        """compute current step lr."""
+        if self.greater(self.warmup_steps, global_step):
+            percent = global_step / self.warmup_steps
+            learning_rate = self.warmup_lr_init + self.learning_rate * percent
+        elif self.greater(global_step, self.decay_start_step_idx):
+            ratio = (global_step - self.decay_start_step_idx) / (self.decay_last_steps)
+            ratio = ratio ** 0.5
+            learning_rate = self.lr_middle * (1 - ratio) + self.lr_end * (ratio)
+        else:
+            ratio = (global_step - self.warmup_steps) / (self.decay_start_step_idx - self.warmup_steps)
+            learning_rate = self.learning_rate * (1 - ratio) + self.lr_middle * ratio
+        return learning_rate

@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Causal Image Modeling Dataset."""
+"""Causal Language Modeling Dataset."""
 import os
 import copy
 import re
 import numpy as np
+import mindspore.dataset as ds
 import mindspore.common.dtype as mstype
 import mindspore.dataset.transforms.c_transforms as C
 from mindformers.tools.register import MindFormerRegister, MindFormerModuleType
@@ -184,13 +185,13 @@ class CausalLanguageModelDataset(BaseDataset):
     def _process_mindrecord_data(cls, dataset_config):
         """Process the mindrecord data"""
         dataset_files = []
-        mind_compile = re.compile("mindrecord0*$")
+        mind_compile = re.compile("mindrecord")
         if dataset_config.data_loader.dataset_dir:
             data_dir = dataset_config.data_loader.pop("dataset_dir")
             if os.path.isdir(data_dir):
                 for r, _, f in os.walk(data_dir):
                     for file in f:
-                        if re.findall(mind_compile, file) or file.endswith(".tfrecord"):
+                        if (re.findall(mind_compile, file) and not file.endswith(".db")) or file.endswith(".tfrecord"):
                             dataset_files.append(os.path.join(r, file))
                 dataset_files.sort()
             else:
@@ -204,9 +205,28 @@ class CausalLanguageModelDataset(BaseDataset):
             raise ValueError(f"data_loader must contain dataset_dir or dataset_files,"
                              f"but get {dataset_config.data_loader}.")
 
+        print(f"dataset config: {dataset_config}")
+
+        start_index = 0
+        if dataset_config.consumed_samples:
+            while start_index < len(dataset_files):
+                d = ds.MindDataset(dataset_files[start_index:start_index+1])
+                if d.get_dataset_size() > dataset_config.consumed_samples:
+                    break
+                else:
+                    dataset_config.consumed_samples -= d.get_dataset_size()
+                    start_index += 1
+            print(f"datafile start_index: {start_index}, consumed samples: {dataset_config.consumed_samples}")
+        
+        print(f"dataloader config : {dataset_config.data_loader}")
+        print(f"dataset files : {dataset_files}")
         dataset = build_dataset_loader(
-            dataset_config.data_loader, default_args={'dataset_files': dataset_files,
+            dataset_config.data_loader, default_args={'dataset_files': dataset_files[start_index:],
                                                       'num_shards': dataset_config.device_num,
                                                       'shard_id': dataset_config.rank_id,
-                                                      'columns_list': dataset_config.input_columns})
+                                                      'columns_list': dataset_config.input_columns,
+                                                      'shuffle': dataset_config.shuffle})
+        if dataset_config.consumed_samples:
+            dataset = dataset.skip(dataset_config.consumed_samples)
+            print(f"skip {dataset_config.consumed_samples} samples")
         return dataset

@@ -63,6 +63,7 @@ def _get_loss_output(output):
     scaling_sens = False
     loss = output
     learning_rate = None
+    grad_norm = None
     if isinstance(output, (tuple, list)):
         if len(output) == 3:
             loss, overflow, scaling_sens = output
@@ -70,6 +71,10 @@ def _get_loss_output(output):
                 scaling_sens = scaling_sens.asnumpy()
         elif len(output) == 4:
             loss, overflow, scaling_sens, learning_rate = output
+            if isinstance(scaling_sens, ms.Tensor):
+                scaling_sens = scaling_sens.asnumpy()
+        elif len(output) == 5:
+            loss, overflow, scaling_sens, learning_rate, grad_norm = output
             if isinstance(scaling_sens, ms.Tensor):
                 scaling_sens = scaling_sens.asnumpy()
         else:
@@ -84,7 +89,7 @@ def _get_loss_output(output):
         invalid_loss_info = "NaN" if np.isnan(loss) else "Inf"
         raise ValueError(f"The current value of loss is {invalid_loss_info}, terminate training.")
 
-    return loss, overflow, scaling_sens, learning_rate
+    return loss, overflow, scaling_sens, learning_rate, grad_norm
 
 
 @MindFormerRegister.register(MindFormerModuleType.CALLBACK)
@@ -176,7 +181,7 @@ class MFLossMonitor(Callback):
         cb_params = run_context.original_args()
         step_seconds = (time.time() - self.step_time) * 1000
         net_outputs = cb_params.net_outputs
-        loss, overflow, scaling_sens, learning_rate = _get_loss_output(net_outputs)
+        loss, overflow, scaling_sens, learning_rate, grad_norm = _get_loss_output(net_outputs)
         if learning_rate is not None:
             self.learning_rate = learning_rate
         loss = self._fix_loss_for_parallel(loss)
@@ -202,20 +207,22 @@ class MFLossMonitor(Callback):
             cur_step_num = (cb_params.cur_step_num - 1) % cb_params.batch_num + 1
 
         # compute time remaining
-        step_remain = (origin_epochs - cur_epoch_num + 1) * steps_per_epoch - cur_step_num
-        time_remain = step_remain * per_step_seconds / 1000
+        # step_remain = (origin_epochs - cur_epoch_num + 1) * steps_per_epoch - cur_step_num
+        # time_remain = step_remain * per_step_seconds / 1000
+        time_remain = (steps_per_epoch - cur_step_num) * per_step_seconds / 1000
 
         # compute throughput
         throughput = self.global_batch_size / self.device_num / (per_step_seconds / 1000)
 
         # compute percent
-        percent = ((cur_epoch_num - 1) * steps_per_epoch +  cur_step_num) / origin_epochs / steps_per_epoch * 100
+        # percent = ((cur_epoch_num - 1) * steps_per_epoch +  cur_step_num) / origin_epochs / steps_per_epoch * 100
+        percent = cur_step_num / steps_per_epoch * 100
 
         if (cb_params.cur_step_num - self.last_print_time) >= self.per_print_times:
             self.last_print_time = cb_params.cur_step_num
             self.print_output_info(cb_params, cur_epoch_num, origin_epochs, throughput,
                                    cur_step_num, steps_per_epoch, loss, per_step_seconds,
-                                   overflow, scaling_sens, time_remain, percent)
+                                   overflow, scaling_sens, time_remain, percent, grad_norm)
 
 
         if check_in_modelarts() and int(os.getenv("RANK_ID", "0")) == int(os.getenv("RANK_SIZE", "1")) - 1:
@@ -243,7 +250,7 @@ class MFLossMonitor(Callback):
 
     def print_output_info(self, cb_params, cur_epoch_num, origin_epochs, throughput,
                           cur_step_num, steps_per_epoch, loss, per_step_seconds,
-                          overflow, scaling_sens, time_remain, percent):
+                          overflow, scaling_sens, time_remain, percent, grad_norm):
         """print output information."""
         if self.learning_rate is not None:
             if isinstance(self.learning_rate, (float, Tensor)):
@@ -291,14 +298,14 @@ class MFLossMonitor(Callback):
         if current_lr is not None:
             if cb_params.dataset_sink_mode:
                 logger.info("{ Epoch:[%3d/%3d], step:[%5d/%5d], loss: %5.3f, "
-                            "per_step_time: %dms, lr: %s, overflow cond: %s, loss_scale: %s",
+                            "per_step_time: %dms, lr: %s, overflow cond: %s, loss_scale: %s, grad_norm: %s",
                             cur_epoch_num, origin_epochs, cur_step_num, steps_per_epoch, loss,
-                            int(per_step_seconds), current_lr, overflow, scaling_sens)
+                            int(per_step_seconds), current_lr, overflow, scaling_sens, grad_norm)
             else:
                 logger.info("{ Epoch:[%3d/%3d], step:[%5d/%5d], loss:[%5.3f/%5.3f], "
-                            "per_step_time: %dms, lr: %s, overflow cond: %s, loss_scale: %s",
+                            "per_step_time: %dms, lr: %s, overflow cond: %s, loss_scale: %s, grad_norm: %s",
                             cur_epoch_num, origin_epochs, cur_step_num, steps_per_epoch, loss, np.mean(self.loss_list),
-                            int(per_step_seconds), current_lr, overflow, scaling_sens)
+                            int(per_step_seconds), current_lr, overflow, scaling_sens, grad_norm)
             show_str = ('|%%-%ds|' % 50) % (int(50 * percent / 100) * "▮")
             logger.info("  %4.1f%% %s %.2f samples/s/p  %s }", percent, show_str, throughput,
                         datetime.timedelta(seconds=int(time_remain)))

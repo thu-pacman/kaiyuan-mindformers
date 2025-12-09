@@ -134,6 +134,8 @@ def check_runner_config(config, dataset):
                                "you should set the config.runner_config.sink_size to %s",
                                data_size, config.runner_config.sink_size, data_size)
             config.runner_config.epochs = int((data_size / config.runner_config.sink_size) * new_epochs)
+            if config.use_total_steps and config.total_steps is not None and config.total_steps > 0:
+                config.runner_config.epochs = int(config.total_steps / config.runner_config.sink_size)
         else:
             config.runner_config.sink_size = data_size
     else:
@@ -141,8 +143,8 @@ def check_runner_config(config, dataset):
         config.runner_config.sink_size = -1
 
     config.data_size = data_size
-    logger.info("Will be Training epochs:%d, sink_size:%d",
-                config.runner_config.origin_epochs, config.runner_config.sink_size)
+    logger.info("Will be Training epochs:%d, sink_size:%d, total steps:%d",
+                config.runner_config.origin_epochs, config.runner_config.sink_size, config.runner_config.epochs*config.runner_config.sink_size)
     logger.info("Create training dataset finish, dataset size:%d", data_size)
 
 
@@ -307,6 +309,26 @@ def transform_and_load_checkpoint(config, model, network, dataset, optimizer=Non
 
     # 4. load ckpt
     load_ckpt(config, network, optimizer=optimizer)
+
+def load_merged_checkpoint(config, model, network, dataset, optimizer=None, do_eval=False, do_predict=False):
+    """
+    load checkpoint into net, transform checkpoint if transform is True
+    1. build net if parallel mode is auto_parallel
+    2. get strategy
+    3. transform checkpoint if need
+    4. load ckpt
+    """
+    if not os.path.realpath(config.load_checkpoint or not os.path.exists(config.load_checkpoint)):
+        raise FileNotFoundError(f"The load_checkpoint must be correct, "
+                                f"but get {config.load_checkpoint}")
+
+    # 1. load merged ckpt
+    load_ckpt(config, network, optimizer=optimizer)
+
+    if context.get_auto_parallel_context('parallel_mode') in ['semi_auto_parallel', 'auto_parallel',
+                                                              'hybrid_parallel']:
+        # 2. build net if parallel mode is auto_parallel
+        build_model(config, model, dataset, do_eval=do_eval, do_predict=do_predict)
 
 
 def build_model(config, model, dataset, do_eval=False, do_predict=False):

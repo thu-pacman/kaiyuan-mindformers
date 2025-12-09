@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """LLaMA models' APIs."""
+import math
 import numpy as np
 import mindspore.common.dtype as mstype
 
@@ -31,6 +32,9 @@ try:
 except ImportError:
     FLASHATTENTION_VALID = False
 
+from mindspore.common.initializer import Normal
+from mindspore import lazy_inline
+
 from mindformers.core.loss.loss import CrossEntropyLoss
 from mindformers.mindformer_book import MindFormerBook
 from mindformers.models.base_model import BaseModel
@@ -38,8 +42,8 @@ from mindformers.modules.layers import Linear
 from mindformers.modules.transformer.op_parallel_config import _check_config
 from mindformers.modules.transformer.transformer import AttentionMask
 from mindformers.tools.register.register import MindFormerModuleType, MindFormerRegister
-from mindformers.pet.tuners.pet_adapter import PetAdapter
-from mindformers.pet.tuners.lora_adapter import LoraAdapter
+#from mindformers.pet.tuners.pet_adapter import PetAdapter
+#from mindformers.pet.tuners.lora_adapter import LoraAdapter
 
 from .llama_config import LlamaConfig
 from .llama_layer import LlamaEmbedding, LlamaRMSNorm, precompute_freqs_cis
@@ -47,9 +51,10 @@ from .llama_transformer import LLamaDecodeLayer
 from ..utils import cell_reuse
 from ...tools.logger import logger
 
-__all__ = ['LlamaModel', 'LlamaForCausalLM', 'LlamaForCausalLMWithLora']
+__all__ = ['LlamaModel', 'LlamaForCausalLM']
 
-def layer_compute_dtype(layer, layer_id, offset, parallel_config, n_layers, select_recompute=False):
+def layer_compute_dtype(layer, layer_id, offset, parallel_config, n_layers,
+                        stage_layer_num_list=None, select_recompute=False):
     r"""
         Default setting for the pipeline is: `(layer_id + offset) // (layers / pipeline_stage)`.
 
@@ -71,16 +76,22 @@ def layer_compute_dtype(layer, layer_id, offset, parallel_config, n_layers, sele
         offset_layer = offset
     else:
         raise TypeError(f"`offset` must be `int` of list of `int`, but got {type(offset)}.")
-
-    pp_id = min((layer_id + offset_layer) // pp_dis, parallel_config.pipeline_stage - 1)
-    layer.pipeline_stage = pp_id
-
-    # Used for optimizer's fusion tag
-    dis = max(int((n_layers + 1) / parallel_config.gradient_aggregation_group), 1)
-    if parallel_config.pipeline_stage > 1:
-        layer.set_comm_fusion(2)
+    
+    if stage_layer_num_list is not None:
+        pp_id = 0
+        cur_layer_id = layer_id + offset_layer
+        while cur_layer_id >= stage_layer_num_list[pp_id]:
+            cur_layer_id -= stage_layer_num_list[pp_id]
+            pp_id += 1
     else:
-        layer.set_comm_fusion(int((layer_id + offset_layer) / dis) + 1)
+        pp_id = min((layer_id + offset_layer) // pp_dis, parallel_config.pipeline_stage - 1)
+    
+    layer.pipeline_stage = pp_id
+    print(f"transformer layer_id: {layer_id} is placed on stage {pp_id}")
+    
+    # Used for optimizer's fusion tag
+    layer.set_comm_fusion(3 + layer_id + offset_layer)
+    
     if isinstance(parallel_config.recompute, bool):
         if parallel_config.recompute and not select_recompute:
             layer.recompute()
@@ -108,11 +119,14 @@ class LlamaModel(BaseModel):
                  config: LlamaConfig = None):
         super().__init__(config, auto_prefix=True)
         _check_config(config.parallel_config)
+        print(f"llama config: {config}")
+        
         if config.batch_size or config.use_past:
             Validator.check_positive_int(config.batch_size)
         self.dtype = config.compute_dtype
         self.num_layers = config.num_layers
         self.pad_token_id = config.pad_token_id
+        self.eos_token_id = config.eos_token_id
         self.is_first_iteration = True
         self.use_past = config.use_past
         self.use_flash_attention = config.use_flash_attention and FLASHATTENTION_VALID
@@ -122,7 +136,7 @@ class LlamaModel(BaseModel):
             logger.info("Current MindSpore do not support flash attention.")
 
         self.freqs_cos, self.freqs_sin, self.swap_mask = precompute_freqs_cis(
-            config.hidden_size // config.num_heads, config.seq_length, dtype=config.rotary_dtype,
+            config.hidden_size // config.num_heads, config.seq_length, config.rope_theta, dtype=config.rotary_dtype,
             pretrain_seqlen=config.pretrain_seqlen, extend_method=config.extend_method)
         self.get_attention_mask = AttentionMask(
             config.seq_length, parallel_config=config.parallel_config.dp_mp_config).to_float(config.compute_dtype)
@@ -138,30 +152,43 @@ class LlamaModel(BaseModel):
         self.gather = P.Gather()
 
         self.tok_embeddings = LlamaEmbedding(
-            config.vocab_size, config.hidden_size, param_init_type=config.param_init_type)
+            config.vocab_size,
+            config.hidden_size,
+            param_init_type=config.param_init_type)
+        self.embed_scale = Tensor([config.embed_scale], dtype=config.compute_dtype)
+        self.mul_embed = P.Mul()
+        
         self.layers = nn.CellList()
         for layer_id in range(config.num_layers):
             layer = LLamaDecodeLayer(config.batch_size,
                                      config.seq_length,
                                      layer_id,
+                                     config.num_layers,
                                      dim=config.hidden_size,
                                      n_heads=config.num_heads,
                                      multiple_of=config.multiple_of,
                                      n_kv_heads=config.n_kv_heads,
                                      ffn_dim_multiplier=config.ffn_dim_multiplier,
+                                     mla_multiplier=config.mla_multiplier,
                                      norm_eps=config.rms_norm_eps,
                                      compute_dtype=config.compute_dtype,
                                      layernorm_compute_dtype=config.layernorm_compute_type,
                                      softmax_compute_dtype=config.softmax_compute_type,
                                      rotary_dtype=config.rotary_dtype,
+                                     mup_width_base=config.mup_width_base,
                                      param_init_type=config.param_init_type,
                                      use_past=config.use_past,
                                      use_flash_attention=config.use_flash_attention,
                                      compute_in_2d=config.compute_in_2d,
                                      use_past_shard=config.use_past_shard,
+                                     qk_norm=config.qk_norm,
+                                     qkv_bias=config.qkv_bias,
+                                     use_sandwich_norm=config.use_sandwich_norm,
+                                     init_std=config.init_std,
                                      parallel_config=config.parallel_config)
-            layer_compute_dtype(layer, layer_id, config.offset, config.parallel_config,
-                                config.num_layers, select_recompute=config.parallel_config.recompute.select_recompute)
+            layer_compute_dtype(layer, layer_id, config.offset, config.parallel_config, config.num_layers,
+                                stage_layer_num_list=config.stage_layer_num_list,
+                                select_recompute=config.parallel_config.recompute.select_recompute)
             self.layers.append(layer)
         self.norm_out = LlamaRMSNorm(config.hidden_size, config.rms_norm_eps,
                                      compute_type=config.layernorm_compute_type)
@@ -171,17 +198,15 @@ class LlamaModel(BaseModel):
             self.tok_embeddings.pipeline_stage = 0
             if config.parallel_config.pipeline_stage > 1:
                 self.norm_out.pipeline_stage = config.parallel_config.pipeline_stage - 1
-                self.tok_embeddings.set_comm_fusion(2)
-                self.norm_out.set_comm_fusion(2)
-            else:
-                self.tok_embeddings.set_comm_fusion(config.parallel_config.gradient_aggregation_group)
-                self.norm_out.set_comm_fusion(config.parallel_config.gradient_aggregation_group)
+            self.tok_embeddings.set_comm_fusion(2)
+            self.norm_out.set_comm_fusion(config.num_layers + 3)
 
             self.tok_embeddings.shard(config.parallel_config)
 
             self.tile.shard(((1, 1, 1, 1), ()))
             self.sub.shard(((1,), (dp, 1, 1)))
             self.mul_mask.shard(((dp, 1, 1, 1), (1,)))
+            self.mul_embed.shard(((dp, 1, 1), (1,)))
             self.expand_dims.shard(((dp, 1, 1),))
             self.not_equal.shard(((dp, 1), ()))
             self.gather.shard(((dp, 1), (1,)))
@@ -196,6 +221,28 @@ class LlamaModel(BaseModel):
             self.gather_past = P.Gather()
             self.expand_dims = P.ExpandDims()
             self.le_past = P.LessEqual()
+        
+        ones = np.ones(shape=(config.seq_length, config.seq_length))
+        # Default lower triangle mask matrix
+        self.lower_triangle_mask = Tensor(np.tril(ones), mstype.float32)
+        self.multiply = P.Mul().shard(((dp, 1, 1), (1, 1, 1)))
+        self.equal = P.Equal().shard(((dp, 1), ()))
+        self.cumsum = P.CumSum(reverse=True).shard(((dp, 1),))
+        self.pow = P.Pow().shard(((), (dp, 1)))
+        self.pow_up_value = 2.0
+        self.pow_down_value = 0.5
+        self.mask_reshape = P.Reshape()
+        self.mask_mul = P.BatchMatMul().shard(
+            ((dp, 1, 1), (dp, 1, 1)))
+        self.up_threshold = 1.2
+        self.down_threshold = 0.8
+        self.greater = P.Greater().shard(((dp, 1, 1), ()))
+        self.less = P.Less().shard(((dp, 1, 1), ()))
+        self.mask_multiply = P.Mul().shard(((dp, 1, 1), (dp, 1, 1)))
+        self.mask_expand = P.ExpandDims().shard(((1, 1),))
+        self.mask_multiply2 = P.Mul().shard(((dp, 1, 1), (1, 1, 1)))
+        
+
     # pylint: disable=W0613
     def construct(self, tokens: Tensor, input_position=None, init_reset=True, batch_valid_length=None):
         """Forward of llama model."""
@@ -206,15 +253,28 @@ class LlamaModel(BaseModel):
                          self.tile(self.reshape(self.freqs_sin, (1, 1, seq_len, -1)), (bs, 1, 1, 1)),
                          self.swap_mask)
             input_mask = self.cast(self.not_equal(tokens, self.pad_token_id), self.dtype)
-            mask = self.get_attention_mask(input_mask)
+            
+            seq_index = self.cast(self.equal(tokens, self.eos_token_id), mstype.float32)
+            seq_mask_rev = self.cumsum(seq_index, 1)
+            
+            seq_mask_exp_up = self.mask_reshape(self.pow(self.pow_up_value, seq_mask_rev), (bs, seq_len, 1))
+            seq_mask_exp_down = self.mask_reshape(self.pow(self.pow_down_value, seq_mask_rev), (bs, 1, seq_len))
+            
+            full_mask = self.mask_mul(seq_mask_exp_up, seq_mask_exp_down)
+            full_mask_small = self.cast(self.less(full_mask, self.up_threshold), mstype.float32)
+            full_mask_great = self.cast(self.greater(full_mask, self.down_threshold), mstype.float32)
+            mask = self.mask_multiply(full_mask_small, full_mask_great)
+            lower_triangle = self.mask_expand(self.lower_triangle_mask, 0)
+            mask = self.mask_multiply2(full_mask, lower_triangle)
+            
             # mask: [bs, seq, seq]
-        else:
-            cur_pos = batch_valid_length - 1
-            valid_length = self.reshape(cur_pos, (-1, 1, 1))
-            freqs_cis = (self.reshape(self.gather_past(self.freqs_cos, cur_pos, 0), (bs, 1, seq_len, -1)),
-                         self.reshape(self.gather_past(self.freqs_sin, cur_pos, 0), (bs, 1, seq_len, -1)),
-                         self.swap_mask)
-            mask = self.cast(self.le_past(self.range, valid_length), self.dtype)
+        # else:
+        #     cur_pos = batch_valid_length - 1
+        #     valid_length = self.reshape(cur_pos, (-1, 1, 1))
+        #     freqs_cis = (self.reshape(self.gather_past(self.freqs_cos, cur_pos, 0), (bs, 1, seq_len, -1)),
+        #                  self.reshape(self.gather_past(self.freqs_sin, cur_pos, 0), (bs, 1, seq_len, -1)),
+        #                  self.swap_mask)
+        #     mask = self.cast(self.le_past(self.range, valid_length), self.dtype)
             # mask: [bs, 1, 1]
         mask = self.sub(self.one, self.cast(mask, self.dtype))
         if not self.use_flash_attention:
@@ -223,6 +283,8 @@ class LlamaModel(BaseModel):
 
         # tokens: [bs, seq/1]
         h = self.tok_embeddings(tokens)
+        h = self.mul_embed(h, self.embed_scale)
+        
         # h: [bs, seq/1, hidden_dim]
         for i in range(self.num_layers):
             h, _ = self.layers[i](h, freqs_cis, mask,
@@ -259,13 +321,14 @@ class LlamaForCausalLM(BaseModel):
             >>> network = LlamaForCausalLM(config=config)
         """
     _support_list = MindFormerBook.get_model_support_list()['llama']
-
-    @cell_reuse()
+    
+    #@lazy_inline
     def __init__(self, config: LlamaConfig = None):
         super(LlamaForCausalLM, self).__init__(config, auto_prefix=True)
         _check_config(config.parallel_config)
         self.ignore_token_id = config.ignore_token_id
         self.pad_token_id = config.pad_token_id
+        self.eos_token_id = config.eos_token_id
 
         self.reshape = P.Reshape()
         self.cast = P.Cast()
@@ -274,13 +337,26 @@ class LlamaForCausalLM(BaseModel):
         self.mul = P.Mul()
         self.add = P.Add()
         self.model = LlamaModel(config=config)
+
+        sigma = config.init_std
+        
+        if config.mup_width_base > 0:
+            ratio = config.hidden_size / config.mup_width_base
+            sigma = sigma / ratio
         self.lm_head = Linear(in_channels=config.hidden_size,
                               out_channels=config.vocab_size,
                               has_bias=False,
                               compute_dtype=config.compute_dtype,
                               param_init_type=config.param_init_type,
-                              weight_init="normal") # meta default: xavier_normal
+                              weight_init=Normal(sigma=sigma, mean=0)) # meta default: xavier_normal
         self.loss = CrossEntropyLoss(parallel_config=config.parallel_config)
+
+        self.logit_softcapping = config.logit_softcapping
+        if self.logit_softcapping is not None:
+            self.logit_softcapping_scale = Tensor(config.logit_softcapping, dtype=mstype.float32)
+            self.inv_logit_softcapping_scale = Tensor(1.0 / config.logit_softcapping, dtype=mstype.float32)
+            self.tanh = P.Tanh()
+            self.mul_logits = P.Mul()
 
         dp = config.parallel_config.data_parallel
         mp = config.parallel_config.model_parallel
@@ -293,10 +369,14 @@ class LlamaForCausalLM(BaseModel):
                 self.lm_head.shard(strategy_matmul=((dp, 1), (1, 1)))
             else:
                 self.lm_head.shard(strategy_matmul=((dp, 1), (mp, 1)))
+            if self.logit_softcapping is not None:
+                self.mul_logits.shard(((dp, mp, 1), ()))
+                self.tanh.shard(((dp, mp, 1),))
             if config.parallel_config.pipeline_stage > 1:
                 self.lm_head.pipeline_stage = config.parallel_config.pipeline_stage - 1
 
-        self.load_checkpoint(config)
+        #self.load_checkpoint(config)
+
 
     def prepare_inputs_for_generation(self, input_ids, **kwargs):
         return {
@@ -308,30 +388,39 @@ class LlamaForCausalLM(BaseModel):
                   input_embeds=None, init_reset=True, batch_valid_length=None):
         """LlamaForCausalLM forward."""
         bsz, seqlen = input_ids.shape
-        if self.training:
-            tokens = self.slice(input_ids, (0, 0), (bsz, seqlen - 1), (1, 1))
-        else:
-            tokens = input_ids
+        #if self.training:
+        #    tokens = self.slice(input_ids, (0, 0), (bsz, seqlen - 1), (1, 1))
+        #else:
+        #    tokens = input_ids
+        tokens = self.slice(input_ids, (0, 0), (bsz, seqlen - 1), (1, 1))
 
         output = self.model(tokens, input_position, init_reset, batch_valid_length)
         logits = self.lm_head(output)
 
-        input_mask = self.cast(self.not_equal(tokens, self.pad_token_id), mstype.float32)
-        if labels is None:
-            labels = self.slice(input_ids, (0, 1), (bsz, seqlen), (1, 1))
-        else:
-            if labels.ndim > 1:
-                if self.training:
-                    labels = self.slice(labels, (0, 1), (bsz, seqlen), (1, 1))
-                label_mask = self.cast(self.not_equal(labels, self.ignore_token_id), mstype.float32)
-                input_mask = self.mul(input_mask, label_mask)
+        labels = self.slice(input_ids, (0, 1), (bsz, seqlen), (1, 1))
+        input_mask = self.cast(self.not_equal(labels, self.pad_token_id), mstype.float32)
+        # if labels is None:
+        # else:
+        #     if labels.ndim > 1:
+        #         if self.training:
+        #             labels = self.slice(labels, (0, 1), (bsz, seqlen), (1, 1))
+        #         label_mask = self.cast(self.not_equal(labels, self.ignore_token_id), mstype.float32)
+        #         input_mask = self.cast(self.not_equal(labels, self.pad_token_id), mstype.float32)
+        #         input_mask = self.mul(input_mask, label_mask)
 
         logits = self.cast(logits, mstype.float32)
-        if not self.training:
-            logits = self.reshape(logits, (bsz, seqlen, -1))
-            # makes cast effective to avoid allgather issue in Mindspore1.10
-            input_mask = self.add(input_mask, 1)
-            return logits, tokens, input_mask
+        
+        #if not self.training:
+        #    logits = self.reshape(logits, (bsz, seqlen, -1))
+        #    # makes cast effective to avoid allgather issue in Mindspore1.10
+        #    input_mask = self.add(input_mask, 1)
+        #    return logits, tokens, input_mask
+        #################################################################
+        
+        if self.logit_softcapping is not None:
+            logits = self.mul_logits(logits, self.inv_logit_softcapping_scale)
+            logits = self.tanh(logits)
+            logits = self.mul_logits(logits, self.logit_softcapping_scale)
 
         if logits.ndim > 2:
             logits = self.reshape(logits, (-1, logits.shape[-1]))
@@ -339,25 +428,3 @@ class LlamaForCausalLM(BaseModel):
         input_mask = self.reshape(input_mask, (-1,))
         loss = self.loss(logits, labels, input_mask)
         return loss
-
-
-@MindFormerRegister.register(MindFormerModuleType.MODELS)
-class LlamaForCausalLMWithLora(LlamaForCausalLM):
-    """Llama Model for finetuning with LoRA
-
-    Args:
-        config (LlamaConfig): The config of network.
-    """
-
-    def __init__(self, config: LlamaConfig = None):
-        ckpt_cfg = config.checkpoint_name_or_path
-        config.checkpoint_name_or_path = None
-        super().__init__(config)
-        # get Pet tuning model.
-        config.pet_config.reg_rules = r'.*wq|.*wk|.*wv|.*wo'
-        self.model = LoraAdapter.get_pet_model(self.model, config.pet_config)
-        # load lora ckpt
-        config.checkpoint_name_or_path = ckpt_cfg
-        self.load_checkpoint(config)
-        # freeze pretrained model
-        PetAdapter.freeze_pretrained_model(self, config.pet_config.pet_type)

@@ -17,12 +17,14 @@
 import json
 from functools import partial
 from typing import Optional
+import copy
 
 from mindspore.nn import Cell
 from mindspore.nn.learning_rate_schedule import LearningRateSchedule
 
 from mindformers.models import BaseModel
 from mindformers.core.lr import LearningRateWiseLayer
+from mindformers.core import build_lr
 from mindformers.tools import logger
 from .utils import check_keywords_in_name
 
@@ -111,6 +113,58 @@ def get_optimizer_grouped_parameters(model: Optional[BaseModel] = None,
 
     param_groups = json.dumps(parameter_group_names, indent=2)
     logger.info("Param groups = %s", param_groups)
+    return list(parameter_group_vars.values())
+
+def get_mup_optimizer_grouped_parameters(model: Optional[BaseModel] = None,
+                                         weight_decay: float = 0.0,
+                                         mup_ratio: float = 0.0,
+                                         lr_schedule_config = None):
+    """Get grouped parameters of the network for training."""
+    if not isinstance(model, (Cell, BaseModel)):
+        raise TypeError(f"model type should be BaseModel, but get {type(model)}")
+
+    def find_in_name(name, key_list):
+        for k in key_list:
+            if name.find(k) >= 0:
+                return True
+        return False
+
+    middle_weight_key_list = [
+        "attention.wo",
+        "attention.wq",
+        "attention.wk",
+        "attention.wv",
+        "feed_forward",
+        "lm_head"
+    ]
+   
+    parameter_group_vars = {}
+    middle_weight_group = {"params": []}
+    # mlp and attention
+    for param in model.trainable_params():
+        if find_in_name(param.name, middle_weight_key_list):
+            middle_weight_group["params"].append(param)
+    middle_lr_config = copy.deepcopy(lr_schedule_config)
+    middle_lr_config.learning_rate = middle_lr_config.learning_rate / mup_ratio
+    if middle_lr_config.lr_middle is not None:
+        middle_lr_config.lr_middle = middle_lr_config.lr_middle / mup_ratio
+    middle_lr_config.lr_end = middle_lr_config.lr_end / mup_ratio
+    middle_lr = build_lr(middle_lr_config)
+    middle_weight_group["lr"] = middle_lr
+    middle_weight_group["weight_decay"] = weight_decay
+    parameter_group_vars["middle_output"] = middle_weight_group
+
+    norm_key_list = [
+        "norm",
+        "embedding"
+    ]
+    norm_weight_group = {"params": []}
+    for param in model.trainable_params():
+        if find_in_name(param.name, norm_key_list):
+            norm_weight_group["params"].append(param)    
+    norm_weight_group["weight_decay"] = weight_decay
+    parameter_group_vars["norm_key"] = norm_weight_group
+
     return list(parameter_group_vars.values())
 
 

@@ -43,6 +43,7 @@ class LlamaConfig(BaseConfig):
                  multiple_of: int = 256,    # make SwiGLU hidden layer size multiple of large power of 2
                  n_kv_heads: Optional[int] = None,
                  ffn_dim_multiplier: Optional[int] = None,
+                 mla_multiplier: Optional[int] = None,
                  rms_norm_eps: float = 1e-5,
                  bos_token_id: int = 1,
                  eos_token_id: int = 2,
@@ -52,6 +53,7 @@ class LlamaConfig(BaseConfig):
                  layernorm_compute_type: str = "float32",
                  softmax_compute_type: str = "float32",
                  rotary_dtype: str = "float32",
+                 rope_theta: float = 10000.0,
                  param_init_type: str = "float16",
                  parallel_config: TransformerOpParallelConfig = default_transformer_config,
                  use_past: bool = False,
@@ -61,12 +63,20 @@ class LlamaConfig(BaseConfig):
                  use_flash_attention: bool = False,
                  offset: int = 0,
                  use_past_shard: bool = False,
+                 qk_norm: bool = False,
+                 qkv_bias: bool = False,
                  checkpoint_name_or_path: str = "",
                  repetition_penalty: float = 1.0,
                  max_decode_length: int = 1024,
                  top_k: int = 5,
                  top_p: float = 1.0,
                  do_sample: bool = True,
+                 mup_width_base: int = -1,
+                 embed_scale: float = 1.0,
+                 use_sandwich_norm: bool = False,
+                 init_std: float = 0.01,
+                 stage_layer_num_list = None,
+                 logit_softcapping: float = None,
                  **kwargs):
         super(LlamaConfig, self).__init__(**kwargs)
         self.batch_size = batch_size
@@ -78,11 +88,13 @@ class LlamaConfig(BaseConfig):
         self.multiple_of = multiple_of
         self.n_kv_heads = n_kv_heads
         self.ffn_dim_multiplier = ffn_dim_multiplier
+        self.mla_multiplier = mla_multiplier
         self.rms_norm_eps = rms_norm_eps
         self.param_init_type = convert_mstype(param_init_type)
         self.layernorm_compute_type = convert_mstype(layernorm_compute_type)
         self.softmax_compute_type = convert_mstype(softmax_compute_type)
         self.rotary_dtype = convert_mstype(rotary_dtype)
+        self.rope_theta = rope_theta
         self.compute_dtype = convert_mstype(compute_dtype)
         self.parallel_config = parallel_config
         self.checkpoint_name_or_path = checkpoint_name_or_path
@@ -97,8 +109,16 @@ class LlamaConfig(BaseConfig):
         self.use_flash_attention = use_flash_attention
         self.offset = offset
         self.use_past_shard = use_past_shard
+        self.qk_norm = qk_norm
+        self.qkv_bias = qkv_bias
         self.repetition_penalty = repetition_penalty
         self.max_decode_length = max_decode_length
         self.top_k = top_k
         self.top_p = top_p
         self.do_sample = do_sample
+        self.mup_width_base = mup_width_base
+        self.embed_scale = embed_scale
+        self.use_sandwich_norm = use_sandwich_norm
+        self.init_std = init_std
+        self.stage_layer_num_list = stage_layer_num_list
+        self.logit_softcapping = logit_softcapping

@@ -32,7 +32,7 @@ from mindformers.tools.register import MindFormerRegister, MindFormerModuleType
 from mindformers.models.base_model import BaseModel
 from mindformers.mindformer_book import MindFormerBook
 from mindformers.tools.logger import logger
-from mindformers.pet import LoraAdapter, PetAdapter
+#from mindformers.pet import LoraAdapter, PetAdapter
 from .gpt2_config import GPT2Config
 from .gpt_modules import GPTTransformerDecoderLayer
 

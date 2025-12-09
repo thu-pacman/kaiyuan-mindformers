@@ -145,6 +145,18 @@ class TrainingArguments:
     eval_epoch_interval: int = field(
         default=None, metadata={"help": "Num of epoch intervals between each eval, 1 means eval on every epoch end. "}
     )
+    do_additional_eval: bool = field(
+        default=None, metadata={"help": "Whether to eval additional dataset. "}
+    )
+    additional_eval_dataset_dir: str = field(
+        default=None, metadata={"help": "additional evaluation dataset directory. "}
+    )
+    use_total_steps: bool = field(
+        default=None, metadata={"help": "Whether to use lr_schedule.total_steps to compute epoch_num."}
+    )
+    train_total_steps: int = field(
+        default=None, metadata={"help": "Steps to compute epoch_num."}
+    )
 
     device_num = int(os.getenv("RANK_SIZE", "1"))
     device_id = int(os.getenv("DEVICE_ID", "0"))
@@ -205,6 +217,14 @@ class TrainingArguments:
             task_config.eval_step_interval, self.eval_step_interval)
         task_config.eval_epoch_interval = _check_training_args(
             task_config.eval_epoch_interval, self.eval_epoch_interval)
+        task_config.do_additional_eval = _check_training_args(
+            task_config.do_additional_eval, self.do_eval)
+        task_config.additional_eval_dataset_dir = _check_training_args(
+            task_config.additional_eval_dataset_dir, self.additional_eval_dataset_dir)
+        task_config.use_total_steps = _check_training_args(
+            task_config.use_total_steps, self.use_total_steps)
+        task_config.train_total_steps = _check_training_args(
+            task_config.train_total_steps, self.train_total_steps)
 
     def _adapt_dataset_config(self, task_config):
         """adapt dataset config."""

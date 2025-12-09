@@ -45,6 +45,64 @@ def tensor_grad_scale_row_tensor(scale, grad):
                      grad.values * F.cast(reciprocal(scale), F.dtype(grad.values)),
                      grad.dense_shape)
 
+@MindFormerRegister.register(MindFormerModuleType.WRAPPER)
+class DynamicLossScaleUpdateWithMinimalCell(nn.Cell):
+    def __init__(self,
+                 loss_scale_value,
+                 scale_factor,
+                 scale_window,
+                 minimum_loss_scale):
+        super(DynamicLossScaleUpdateWithMinimalCell, self).__init__()
+
+        self.scale_window = Tensor(scale_window, dtype=mstype.int32)
+        self.scale_factor = Tensor(scale_factor, dtype=mstype.float32)
+        self.loss_scale_value = loss_scale_value
+
+        self.cur_iter = Parameter(Tensor(1, dtype=mstype.int32), name="current_iterator_step")
+        self.last_overflow_iter = Parameter(Tensor(0, dtype=mstype.int32), name="last_overflow_iterator_step")
+        self.select = P.Select()
+        self.max = P.Maximum()
+        self.minimum_loss_scale = Tensor(minimum_loss_scale, dtype=mstype.float32)
+        self.reciprocal = P.Reciprocal()
+        self.less_equal = P.LessEqual()
+        self.logic_and = P.LogicalAnd()
+        self.logic_not = P.LogicalNot()
+        self.logic_or = P.LogicalOr()
+        self.const_true = Tensor(True, dtype=mstype.bool_)
+        print("build dynamic loss scale with minimal value")
+
+    def get_loss_scale(self):
+        """
+        Get Loss Scale value.
+
+        Returns:
+            float, the loss scale value.
+
+        Examples:
+            >>> from mindspore import nn
+            >>> manager = nn.DynamicLossScaleUpdateCell(loss_scale_value=212, scale_factor=2, scale_window=1000)
+            >>> output = manager.get_loss_scale()
+            >>> print(output)
+            212
+        """
+        return self.loss_scale_value
+
+    def construct(self, loss_scale, overflow):
+        overflow_cond = overflow
+        loss_scale_on_overflow = self.select(overflow_cond, self.max(loss_scale * self.reciprocal(self.scale_factor),
+                                                                     self.minimum_loss_scale), loss_scale)
+        should_inc = self.less_equal(self.scale_window, self.cur_iter - self.last_overflow_iter)
+        last_iter_cond = self.logic_or(overflow_cond, should_inc)
+        last_overflow_iter = self.select(last_iter_cond, self.cur_iter, self.last_overflow_iter)
+        last_iter = F.assign(self.last_overflow_iter, last_overflow_iter)
+        update_scale_cond = self.logic_and(should_inc, self.logic_not(overflow_cond))
+        scale_mul_res = loss_scale_on_overflow * self.scale_factor
+        scaled_loss_scale = self.select(update_scale_cond, scale_mul_res, loss_scale_on_overflow)
+        F.assign(loss_scale, scaled_loss_scale)
+        inc_cur_iter = self.cur_iter + 1
+        inc_cur_iter = F.depend(inc_cur_iter, last_iter)
+        F.assign(self.cur_iter, inc_cur_iter)
+        return overflow
 
 @MindFormerRegister.register(MindFormerModuleType.WRAPPER)
 class MFTrainOneStepCell(nn.TrainOneStepWithLossScaleCell):
@@ -92,6 +150,7 @@ class MFTrainOneStepCell(nn.TrainOneStepWithLossScaleCell):
         self.clip_grad_norm = ClipGradNorm(max_norm=max_grad_norm)
         self.parallel_config = kwargs.pop("parallel_config", None)
         self.learning_rate = deepcopy(self.optimizer.learning_rate)
+        self.grad_norm_base = Tensor([0.0], mstype.float32)
 
     def construct(self, *inputs):
         """forward and backward."""
@@ -118,11 +177,15 @@ class MFTrainOneStepCell(nn.TrainOneStepWithLossScaleCell):
         cond = self.get_overflow_status(status, grads)
         overflow = self.process_loss_scale(cond)
         # if there is no overflow, do optimize
+        grad_norm = self.grad_norm_base
         if not overflow:
             if self.use_clip_grad:
-                grads, _ = self.clip_grad_norm(grads)
+                grads, grad_norm = self.clip_grad_norm(grads)
             loss = F.depend(loss, self.optimizer(grads))
-        return loss, overflow, scaling_sens, learning_rate
+        else:
+            self.optimizer.assignadd(self.optimizer.global_step, self.optimizer.global_step_increase_tensor)
+
+        return loss, overflow, scaling_sens, learning_rate, grad_norm
 
 
 grad_scale = C.MultitypeFuncGraph("grad_scale")
@@ -219,6 +282,7 @@ class MFPipelineWithLossScaleCell(nn.TrainOneStepCell):
         self.micro_size = micro_batch_num
         self.parallel_config = kwargs.pop("parallel_config", None)
         self.learning_rate = deepcopy(self.optimizer.learning_rate)
+        self.grad_norm_base = Tensor([0.0], mstype.float32)
 
     @C.add_flags(has_effect=True)
     def construct(self, *inputs):
@@ -247,8 +311,9 @@ class MFPipelineWithLossScaleCell(nn.TrainOneStepCell):
             accu_grads = self.grad_reducer(self.accu_grads)
             grads = self.hyper_map(F.partial(grad_scale, scaling_sens * self.degree), grads, accu_grads)
 
+        grad_norm = self.grad_norm_base
         if self.use_clip_grad:
-            grads, _ = self.clip_grad_norm(grads)
+            grads, grad_norm = self.clip_grad_norm(grads)
 
         learning_rate = self.learning_rate
         if self.optimizer.dynamic_lr:
@@ -267,5 +332,7 @@ class MFPipelineWithLossScaleCell(nn.TrainOneStepCell):
 
         if not overflow:
             loss = F.depend(loss, self.optimizer(grads))
+        else:
+            self.optimizer.assignadd(self.optimizer.global_step, self.optimizer.global_step_increase_tensor)
 
-        return loss, overflow, scaling_sens.value(), learning_rate
+        return loss, overflow, scaling_sens.value(), learning_rate, grad_norm

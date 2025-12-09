@@ -16,6 +16,8 @@
 import math
 import os
 import shutil
+import time
+import copy
 from pprint import pprint
 from functools import partial
 from typing import Optional, Union, List
@@ -46,8 +48,8 @@ from mindformers.tools.utils import count_params
 from mindformers.auto_class import AutoModel
 from .config_args import ConfigArguments
 from .training_args import TrainingArguments
-from .utils import check_runner_config, transform_and_load_checkpoint, load_resume_context_from_checkpoint
-from .optimizer_grouped_parameters import get_optimizer_grouped_parameters
+from .utils import check_runner_config, transform_and_load_checkpoint, load_resume_context_from_checkpoint, load_merged_checkpoint
+from .optimizer_grouped_parameters import get_optimizer_grouped_parameters, get_mup_optimizer_grouped_parameters
 from .utils import set_seed, check_train_data_loader_type, \
     check_eval_data_loader_type, check_optimizer_and_lr_type, check_wrapper_config
 
@@ -58,6 +60,29 @@ SUPPORT_PIPELINE_INPUT_DATA = MindFormerBook().get_pipeline_support_input_data_l
 CURRENT_PROJECT_PATH = MindFormerBook().get_project_path()
 DEFAULT_CONFIG_DIR = 'configs'
 
+def download_ckpt_from_obs(remote_url, local_url, rank):
+    """
+        Download the dataset from the obs.
+        src_data_url (Str): should be the dataset path in the obs
+        tgt_data_path (Str): the local dataset path
+        rank (Int): the current rank id
+
+    """
+    import moxing as mox
+    # print(f"begin download ckpt from {obs_ckpt_url}")
+
+    # if not os.path.exists(os.path.join(cache_url, f"rank_{rank}")):
+    #     os.makedirs(os.path.join(cache_url, f"rank_{rank}"), exist_ok=True)
+    # if not os.path.exists(cache_url):
+    #     os.makedirs(cache_url, exist_ok=True)
+    time.sleep(rank % 4)
+    try:
+        mox.file.copy(src_url=remote_url, dst_url=local_url)
+    except Exception as error:
+        print(f"Error: {error}, download again...")
+        time.sleep(10)
+        mox.file.copy(src_url=remote_url, dst_url=local_url)
+    print(f"Rank {rank} download ckpt {remote_url} succeed!", flush=True)
 
 class BaseTrainer:
     r"""Base Task Trainer.
@@ -344,11 +369,18 @@ class BaseTrainer:
 
         weight_decay = self.config.optimizer.weight_decay if self.config.optimizer.weight_decay else 0.
         layer_decay = self.config.layer_decay if self.config.layer_decay else 1.0
-        group_params = get_optimizer_grouped_parameters(network,
-                                                        weight_decay,
-                                                        lr_schedule,
-                                                        layer_scale=layer_scale,
-                                                        layer_decay=layer_decay)
+        if self.config.model.model_config.mup_width_base is not None:
+            ratio = self.config.model.model_config.hidden_size / self.config.model.model_config.mup_width_base
+            group_params = get_mup_optimizer_grouped_parameters(network,
+                                                                weight_decay,
+                                                                ratio,
+                                                                self.config.lr_schedule)
+        else:
+            group_params = get_optimizer_grouped_parameters(network,
+                                                            weight_decay,
+                                                            lr_schedule,
+                                                            layer_scale=layer_scale,
+                                                            layer_decay=layer_decay)
         if lr_schedule is not None:
             self.optimizer = build_optim(
                 self.config.optimizer,
@@ -373,6 +405,9 @@ class BaseTrainer:
         if self.config.lr_schedule:
             warmup_epochs = self.config.lr_schedule.pop("warmup_epochs", None)
             warmup_ratio = self.config.lr_schedule.pop("warmup_ratio", None)
+            warmup_steps = self.config.lr_schedule.pop("warmup_steps", None)
+            # WSD
+            decay_ratio = self.config.lr_schedule.pop("decay_ratio", None)
 
             if not self.config.runner_config.sink_mode:
                 total_steps = int(self.config.runner_config.epochs * train_data_size)
@@ -389,12 +424,19 @@ class BaseTrainer:
                                "it will multiply the data size to represent the warmup steps")
                 self.config.lr_schedule.warmup_steps = int(warmup_epochs * train_data_size)
 
-            if warmup_ratio is not None:
-                self.config.lr_schedule.warmup_steps = int(total_steps * warmup_ratio)
-
             self.config.lr_schedule.total_steps = total_steps \
                 if self.config.lr_schedule.total_steps is None or self.config.lr_schedule.total_steps == -1 \
                 else int(self.config.lr_schedule.total_steps)
+
+            if warmup_ratio is not None:
+                self.config.lr_schedule.warmup_steps = int(self.config.lr_schedule.total_steps * warmup_ratio)
+
+            if warmup_steps is not None:
+                self.config.lr_schedule.warmup_steps = int(warmup_steps)
+
+            if decay_ratio is not None: #WSD
+                self.config.lr_schedule.decay_last_steps = int(self.config.lr_schedule.total_steps * decay_ratio)
+
 
             self.config.lr_schedule.learning_rate = self.learning_rate_scale(
                 self.config.lr_schedule.learning_rate, scale_factor) \
@@ -522,9 +564,32 @@ class BaseTrainer:
         is_full_config = kwargs.get("is_full_config", False)
         config = self.set_config(config, is_full_config)
 
-        if config.resume_training and config.load_checkpoint:
-            logger.info(".............Start load resume context from checkpoint..................")
-            load_resume_context_from_checkpoint(config)
+        if config.load_checkpoint:
+            rank = int(os.getenv("RANK_ID", "0"))
+            if config.resume_merged_ckpt:
+                logger.info(".............Start load merged checkpoint..................")
+                obs_ckpt_url = os.path.join(config.load_checkpoint, config.restore_ckpt_name_prefix)
+                local_url = f"/cache/checkpoint/{config.restore_ckpt_name_prefix}"
+                config.load_checkpoint = local_url
+                if rank%8==0:
+                    download_ckpt_from_obs(obs_ckpt_url, local_url, rank)
+                    with open('/cache/checkpoint/download_successed.txt', 'w')as fl:
+                        fl.write("")
+                else:
+                    while not os.path.isfile('/cache/checkpoint/download_successed.txt'):
+                        time.sleep(3)
+            else:
+                download_rank = rank%config.parallel.optimizer_weight_shard_size if config.reuse_ckpt else rank
+                obs_ckpt_url = os.path.join(config.load_checkpoint,
+                                            f"rank_{download_rank}",
+                                            f"{config.restore_ckpt_name_prefix.replace('*', str(download_rank))}")
+                local_url = f"/cache/checkpoint/rank_{rank}.ckpt"
+                download_ckpt_from_obs(obs_ckpt_url, local_url, rank)
+                config.load_checkpoint = local_url
+            
+            if config.resume_training:
+                logger.info(".............Start load resume context from checkpoint..................")
+                load_resume_context_from_checkpoint(config)
 
         # build dataset
         logger.info(".........Build Dataset For Train..........")
@@ -532,6 +597,7 @@ class BaseTrainer:
             dataset = self.create_train_dataset()
         self.set_train_dataset(dataset)
         check_runner_config(config, dataset)
+        config.runner_config.epochs += config.runner_config.initial_epoch
         if config.runner_config.sink_mode:
             epoch_num = math.ceil((config.runner_config.epochs - config.runner_config.initial_epoch)
                                   * config.runner_config.sink_size / dataset.get_dataset_size())
@@ -606,14 +672,16 @@ class BaseTrainer:
 
         # resume checkpoint
         if config.load_checkpoint or config.only_save_strategy:
-            if config.resume_training:
-                logger.info(".............Start resume training from checkpoint..................")
-                transform_and_load_checkpoint(config, model, network, dataset, optimizer=optimizer)
+            logger.info(".............Start training from checkpoint..................")
+            if config.resume_merged_ckpt:
+                load_merged_checkpoint(config, model, network, dataset, optimizer=optimizer)
             else:
-                if config.load_checkpoint in SUPPORT_MODEL_NAMES:
-                    config.load_checkpoint = \
-                        AutoModel.from_pretrained(config.load_checkpoint).default_checkpoint_download_path
-                transform_and_load_checkpoint(config, model, network, dataset)
+                transform_and_load_checkpoint(config, model, network, dataset, optimizer=optimizer)
+            # else:
+            #     if config.load_checkpoint in SUPPORT_MODEL_NAMES:
+            #         config.load_checkpoint = \
+            #             AutoModel.from_pretrained(config.load_checkpoint).default_checkpoint_download_path
+            #     transform_and_load_checkpoint(config, model, network, dataset)
 
         # build evaluate in training
         if config.do_eval:
@@ -632,6 +700,25 @@ class BaseTrainer:
                 epoch_interval=config.eval_epoch_interval if config.eval_epoch_interval else -1,
             )
             callbacks.append(eval_callback)
+        
+        if config.do_additional_eval:
+            logger.info(".........Build Additional Evaluation Datasets in Training Callback..........")
+            logger.info(f"additional eval dataset dirs: {self.config.additional_eval_dataset_dir}")
+            
+            additional_eval_dataset_dir = self.config.additional_eval_dataset_dir
+            additional_eval_dataset_task = copy.deepcopy(self.config.eval_dataset_task)
+            additional_eval_dataset_task.dataset_config.data_loader.dataset_dir = additional_eval_dataset_dir
+            additional_eval_dataset = build_dataset(additional_eval_dataset_task)
+            additional_eval_callback = EvalCallBack(
+                partial(
+                    self._evaluate_in_training,
+                    model=model,
+                    eval_dataset=additional_eval_dataset,
+                ),
+                step_interval=config.eval_step_interval if config.eval_step_interval else 100,
+                epoch_interval=config.eval_epoch_interval if config.eval_epoch_interval else -1,
+            )
+            callbacks.append(additional_eval_callback)
 
         logger.info(".........Starting Training Model..........")
         if int(os.getenv("RANK_ID", '0')) % 8 == 0:
